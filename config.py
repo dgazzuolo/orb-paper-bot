@@ -1,0 +1,44 @@
+from dataclasses import dataclass
+from typing import Dict, List
+
+
+@dataclass(frozen=True)
+class SymbolConfig:
+    instrument: str           # e.g., "EUR_USD"
+    pip_size: float           # 0.0001 for most FX, 0.01 for JPY pairs
+    price_decimals: int       # 5 for most FX, 3 for JPY pairs
+    buffer_pips: float = 3.0  # Pine Script default: 3.0 pips
+    min_units: int = 1        # OANDA supports 1-unit precision
+
+
+SYMBOLS: Dict[str, SymbolConfig] = {
+    "EUR_USD": SymbolConfig(instrument="EUR_USD", pip_size=0.0001, price_decimals=5, buffer_pips=3.0),
+    "GBP_USD": SymbolConfig(instrument="GBP_USD", pip_size=0.0001, price_decimals=5, buffer_pips=3.0),
+    "USD_JPY": SymbolConfig(instrument="USD_JPY", pip_size=0.01, price_decimals=3, buffer_pips=3.0),
+}
+
+# Session & Strategy Timing (America/New_York)
+TIMEZONE = "America/New_York"
+RANGE_START_HHMM = "08:00"
+RANGE_END_HHMM = "09:30"
+BREAKOUT_CLOSE_HHMM = "09:45"
+CONFIRM_CLOSE_HHMM = "09:50"
+CONF_BARS = 1
+LAST_ENTRY_HHMM = "11:00"
+EOD_FLATTEN_HHMM = "15:55"
+DIRECTION = "BOTH"  # "BOTH", "LONG_ONLY", or "SHORT_ONLY"
+
+# Partial Take-Profit Ladder (30% / 30% / 30% + 10% runner)
+TP_LEVELS = [
+    {"r_multiple": 0.25, "close_fraction": 0.30},
+    {"r_multiple": 0.60, "close_fraction": 0.30},
+    {"r_multiple": 1.00, "close_fraction": 0.30},
+]
+RUNNER_FRACTION = 0.10
+
+# Variable Break-Even Trigger (in R-multiples; set to 0.25, 0.60, 1.00, or None to disable)
+BE_TRIGGER_R: float = 1.00
+
+# News Blackout Windows (ET HH:MM strings)
+NEWS_BLACKOUT_TIMES: List[str] = []
+NEWS_BLACKOUT_WINDOW_MINS = 5

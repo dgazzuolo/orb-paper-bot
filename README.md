@@ -1,0 +1,30 @@
+# Opening Range Breakout (ORB) Paper Trading Bot — OANDA v20 Practice
+
+Automated paper-trading engine implementing a **15-minute Opening Range Breakout + 5-minute Confirmation** strategy on OANDA's v20 Practice API, with strict risk controls, partial profit scale-outs, SQLite state persistence, and daily email summaries.
+
+## Strategy & Risk Rules
+- **Session Window (`America/New_York`):**
+  - **08:00–09:30 ET:** Builds Opening Range (`rangeHi`, `rangeLo`, `rangeMid`) from 15m candle closes.
+  - **09:45 ET:** Evaluates 15m breakout close above `rangeHi` (Long) or below `rangeLo` (Short).
+  - **09:50 ET:** Confirms on the first 5m candle closing beyond the breakout level (subject to `11:00 ET` entry cutoff and news blackout filter).
+  - **15:55 ET:** Flattens all open positions and emails a daily summary.
+- **Stop-Loss:** `rangeMid ± (spread + buffer pips)`.
+- **Profit Taking & Runner:**
+  - Close **30%** at **+0.25R**
+  - Close **30%** at **+0.60R**
+  - Close **30%** at **+1.00R**
+  - Leave **10% runner** open until stop-loss or `15:55 ET` close.
+  - Adjustable break-even stop trigger (`BE_TRIGGER_R` in `config.py`).
+- **Hard Risk Guardrails (`risk.py`):**
+  - **Max Risk Per Trade:** `0.3%` of current equity
+  - **Daily Risk Cap:** `1.0%` of `08:00 ET` starting balance (max 3 trades/day)
+  - **Daily Loss Limit:** `4.0%` of previous day's closing balance (halts trading for the day)
+  - **Blown Account Kill Switch:** `10.0%` cumulative loss from `$15,000.00` starting equity (`$13,500.00` floor) — halts the bot until reset with `--reset-account`.
+
+## Local Setup & Verification
+1. Copy `.env.example` to `.env` and fill in your OANDA practice token, account ID, and Gmail App Password.
+2. Install dependencies:
+   ```bash
+   python -m venv .venv
+   source .venv/bin/activate   # Windows: .venv\Scripts\activate
+   pip install -r requirements.txt

@@ -1,0 +1,322 @@
+import math
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Dict, List, Optional
+import pytz
+
+from broker_oanda import OandaPracticeClient
+from config import (
+    BE_TRIGGER_R,
+    BREAKOUT_CLOSE_HHMM,
+    CONF_BARS,
+    CONFIRM_CLOSE_HHMM,
+    DIRECTION,
+    EOD_FLATTEN_HHMM,
+    LAST_ENTRY_HHMM,
+    NEWS_BLACKOUT_TIMES,
+    NEWS_BLACKOUT_WINDOW_MINS,
+    RANGE_END_HHMM,
+    RANGE_START_HHMM,
+    SymbolConfig,
+    TP_LEVELS,
+)
+from risk import AccountRiskState
+
+NY_TZ = pytz.timezone("America/New_York")
+
+
+def _hhmm_to_min(hhmm: str) -> int:
+    h, m = map(int, hhmm.strip().split(":"))
+    return h * 60 + m
+
+
+def _in_news_blackout(close_min: int) -> bool:
+    for item in NEWS_BLACKOUT_TIMES:
+        t = _hhmm_to_min(item)
+        if abs(close_min - t) <= NEWS_BLACKOUT_WINDOW_MINS:
+            return True
+    return False
+
+
+@dataclass
+class ActivePosition:
+    instrument: str
+    trade_id: str
+    direction: int          # +1 = LONG, -1 = SHORT
+    entry_price: float
+    stop_price: float
+    r_distance: float
+    initial_units: int
+    remaining_units: int
+    tp_hits: List[bool] = field(default_factory=lambda: [False, False, False])
+    moved_to_be: bool = False
+
+
+@dataclass
+class SymbolSessionState:
+    instrument: str
+    session_date: str = ""
+    state: int = 0          # Mirrors Pine Script states 0..6
+    range_hi: Optional[float] = None
+    range_lo: Optional[float] = None
+    bk_dir: int = 0         # +1 = LONG, -1 = SHORT
+    bk_close: Optional[float] = None
+    active_pos: Optional[ActivePosition] = None
+    events: List[str] = field(default_factory=list)
+
+    @property
+    def range_mid(self) -> Optional[float]:
+        if self.range_hi is None or self.range_lo is None:
+            return None
+        return (self.range_hi + self.range_lo) / 2.0
+
+
+class ORBStrategyEngine:
+    def __init__(
+        self,
+        client: OandaPracticeClient,
+        risk: AccountRiskState,
+        symbols: Dict[str, SymbolConfig],
+    ) -> None:
+        self.client = client
+        self.risk = risk
+        self.symbols = symbols
+        self.sessions: Dict[str, SymbolSessionState] = {
+            sym: SymbolSessionState(instrument=sym) for sym in symbols
+        }
+
+        self.range_start_min = _hhmm_to_min(RANGE_START_HHMM)
+        self.range_end_min = _hhmm_to_min(RANGE_END_HHMM)
+        self.bk_close_min = _hhmm_to_min(BREAKOUT_CLOSE_HHMM)
+        self.cf_close_min = _hhmm_to_min(CONFIRM_CLOSE_HHMM)
+        self.last_entry_min = _hhmm_to_min(LAST_ENTRY_HHMM)
+        self.eod_min = _hhmm_to_min(EOD_FLATTEN_HHMM)
+
+    def _log(self, sym: str, msg: str) -> None:
+        ts = datetime.now(NY_TZ).strftime("%Y-%m-%d %H:%M:%S ET")
+        line = f"[{ts}] [{sym}] {msg}"
+        print(line)
+        self.sessions[sym].events.append(line)
+
+    def _reset_symbol_if_new_day(self, sym: str, today_str: str) -> None:
+        s = self.sessions[sym]
+        if s.session_date != today_str:
+            self.sessions[sym] = SymbolSessionState(instrument=sym, session_date=today_str, state=1)
+
+    def _manage_active_position(
+        self, sym: str, cfg: SymbolConfig, latest_5m: Dict[str, float]
+    ) -> None:
+        s = self.sessions[sym]
+        pos = s.active_pos
+        if not pos:
+            return
+
+        # Verify trade is still open at OANDA (in case stop-loss already filled)
+        open_trades = {t["id"]: t for t in self.client.get_open_trades()}
+        if pos.trade_id not in open_trades:
+            self._log(sym, f"Trade {pos.trade_id} closed externally (stop-loss hit).")
+            s.active_pos = None
+            return
+
+        pos.remaining_units = abs(int(float(open_trades[pos.trade_id]["currentUnits"])))
+        bar_high = latest_5m["high"]
+        bar_low = latest_5m["low"]
+
+        # 1. Check 30% / 30% / 30% Scale-Out Ladder (leaving 10% runner)
+        for idx, level in enumerate(TP_LEVELS):
+            if pos.tp_hits[idx]:
+                continue
+            r_mult = level["r_multiple"]
+            target_px = (
+                pos.entry_price + r_mult * pos.r_distance
+                if pos.direction == 1
+                else pos.entry_price - r_mult * pos.r_distance
+            )
+            hit = (bar_high >= target_px) if pos.direction == 1 else (bar_low <= target_px)
+            if hit:
+                units_to_close = math.floor(pos.initial_units * level["close_fraction"])
+                units_to_close = min(units_to_close, pos.remaining_units)
+                if units_to_close > 0:
+                    self.client.close_partial_trade(pos.trade_id, units_to_close)
+                    pos.remaining_units -= units_to_close
+                pos.tp_hits[idx] = True
+                self._log(
+                    sym,
+                    f"TP{idx + 1} (+{r_mult:.2f}R @ {target_px:.{cfg.price_decimals}f}) hit: "
+                    f"closed {units_to_close} units (30%). Remaining: {pos.remaining_units} units.",
+                )
+
+        # 2. Check Variable Break-Even Move (BE_TRIGGER_R)
+        if BE_TRIGGER_R is not None and not pos.moved_to_be and pos.remaining_units > 0:
+            be_trigger_px = (
+                pos.entry_price + BE_TRIGGER_R * pos.r_distance
+                if pos.direction == 1
+                else pos.entry_price - BE_TRIGGER_R * pos.r_distance
+            )
+            be_hit = (bar_high >= be_trigger_px) if pos.direction == 1 else (bar_low <= be_trigger_px)
+            if be_hit:
+                self.client.update_trade_stop_loss(
+                    pos.trade_id, pos.entry_price, price_decimals=cfg.price_decimals
+                )
+                pos.stop_price = pos.entry_price
+                pos.moved_to_be = True
+                self._log(
+                    sym,
+                    f"BREAKEVEN (+{BE_TRIGGER_R:.2f}R reached): moved stop-loss to entry "
+                    f"{pos.entry_price:.{cfg.price_decimals}f}.",
+                )
+
+    def step_symbol(self, sym: str) -> None:
+        cfg = self.symbols[sym]
+        now_ny = datetime.now(NY_TZ)
+        today_str = now_ny.strftime("%Y-%m-%d")
+        now_min = now_ny.hour * 60 + now_ny.minute
+
+        if now_min < self.range_start_min:
+            return
+
+        self._reset_symbol_if_new_day(sym, today_str)
+        s = self.sessions[sym]
+
+        # Fetch latest completed M15 and M5 candles
+        m15_candles = self.client.get_candles(sym, granularity="M15", count=16, only_complete=True)
+        m5_candles = self.client.get_candles(sym, granularity="M5", count=12, only_complete=True)
+        if not m15_candles or not m5_candles:
+            return
+
+        latest_5m = m5_candles[-1]
+        # Candle close minute = candle start + 5m (or + 15m for M15)
+        last_5m_close_min = latest_5m["time_ny"].hour * 60 + latest_5m["time_ny"].minute + 5
+
+        # End-of-Day Flatten at 15:55 ET
+        if now_min >= self.eod_min:
+            if s.active_pos is not None:
+                self.client.close_all_open_trades()
+                self._log(sym, f"EOD flatten ({EOD_FLATTEN_HHMM} ET): closed remaining runner/position.")
+                s.active_pos = None
+            return
+
+        # Manage any open trade first (30/30/30 scale-outs + variable break-even)
+        if s.active_pos is not None:
+            self._manage_active_position(sym, cfg, latest_5m)
+
+        # State 1: Build 08:00 - 09:30 ET Opening Range from 15m closes
+        if s.state == 1:
+            todays_range_bars = [
+                c
+                for c in m15_candles
+                if c["time_ny"].strftime("%Y-%m-%d") == today_str
+                and self.range_start_min <= (c["time_ny"].hour * 60 + c["time_ny"].minute) < self.range_end_min
+            ]
+            if todays_range_bars:
+                s.range_hi = max(c["close"] for c in todays_range_bars)
+                s.range_lo = min(c["close"] for c in todays_range_bars)
+
+            if now_min >= self.range_end_min and s.range_hi is not None and s.range_lo is not None:
+                s.state = 2
+                self._log(
+                    sym,
+                    f"Range locked (08:00-09:30 ET): Hi={s.range_hi:.{cfg.price_decimals}f}, "
+                    f"Lo={s.range_lo:.{cfg.price_decimals}f}, Mid={s.range_mid:.{cfg.price_decimals}f}",
+                )
+
+        # State 2: Check 09:45 ET 15m Breakout Close
+        if s.state == 2 and s.range_hi is not None and s.range_lo is not None:
+            bk_bars = [
+                c
+                for c in m15_candles
+                if c["time_ny"].strftime("%Y-%m-%d") == today_str
+                and (c["time_ny"].hour * 60 + c["time_ny"].minute + 15) == self.bk_close_min
+            ]
+            if bk_bars:
+                bk_bar = bk_bars[-1]
+                c_px = bk_bar["close"]
+                if c_px > s.range_hi and DIRECTION in ("BOTH", "LONG_ONLY"):
+                    s.bk_dir = 1
+                    s.bk_close = c_px
+                    s.state = 3
+                    self._log(sym, f"BREAKOUT LONG on 09:45 15m close ({c_px:.{cfg.price_decimals}f} > {s.range_hi:.{cfg.price_decimals}f})")
+                elif c_px < s.range_lo and DIRECTION in ("BOTH", "SHORT_ONLY"):
+                    s.bk_dir = -1
+                    s.bk_close = c_px
+                    s.state = 3
+                    self._log(sym, f"BREAKOUT SHORT on 09:45 15m close ({c_px:.{cfg.price_decimals}f} < {s.range_lo:.{cfg.price_decimals}f})")
+                else:
+                    s.state = 4
+                    self._log(sym, f"No breakout: 09:45 15m close ({c_px:.{cfg.price_decimals}f}) stayed inside range.")
+
+        # State 3: Check 09:50 ET 5m Confirmation Close & Execute Entry
+        if s.state == 3 and s.range_hi is not None and s.range_lo is not None and s.range_mid is not None:
+            max_cf_min = self.cf_close_min + 5 * (CONF_BARS - 1)
+            if self.cf_close_min <= last_5m_close_min <= max_cf_min:
+                c_px = latest_5m["close"]
+                beyond = (c_px > s.range_hi) if s.bk_dir == 1 else (c_px < s.range_lo)
+                if beyond:
+                    s.state = 5
+                    side_label = "LONG" if s.bk_dir == 1 else "SHORT"
+                    self._log(sym, f"CONFIRMATION {side_label} on 5m close ({c_px:.{cfg.price_decimals}f})")
+
+                    # Time & news filters
+                    if last_5m_close_min > self.last_entry_min:
+                        self._log(sym, "Entry skipped: past last entry time.")
+                        return
+                    if _in_news_blackout(last_5m_close_min):
+                        self._log(sym, "Entry skipped: inside news blackout window.")
+                        return
+                    if s.active_pos is not None:
+                        self._log(sym, "Entry skipped: position already open.")
+                        return
+
+                    # Live pricing, spread, and USD conversion for exact position sizing
+                    px = self.client.get_pricing(sym)
+                    exec_price = px["ask"] if s.bk_dir == 1 else px["bid"]
+                    usd_rate = self.client.get_usd_conversion_rate(sym)
+
+                    allowed, units, stop_px, risk_usd, reason = self.risk.calculate_position(
+                        direction=s.bk_dir,
+                        entry_price=exec_price,
+                        range_mid=s.range_mid,
+                        spread_px=px["spread"],
+                        pip_size=cfg.pip_size,
+                        buffer_pips=cfg.buffer_pips,
+                        usd_per_price_unit=usd_rate,
+                        min_units=cfg.min_units,
+                    )
+                    if not allowed:
+                        self._log(sym, f"Order blocked by risk engine: {reason}")
+                        return
+
+                    resp = self.client.place_market_order(
+                        instrument=sym,
+                        direction=s.bk_dir,
+                        units=units,
+                        stop_loss_price=stop_px,
+                        price_decimals=cfg.price_decimals,
+                    )
+                    fill_tx = resp.get("orderFillTransaction", {})
+                    trade_opened = fill_tx.get("tradeOpened", {})
+                    trade_id = trade_opened.get("tradeID", "")
+                    fill_price = float(fill_tx.get("price", exec_price))
+                    r_dist = abs(fill_price - stop_px)
+
+                    self.risk.trades_today += 1
+                    self.risk.risk_used_today_usd += risk_usd
+                    s.active_pos = ActivePosition(
+                        instrument=sym,
+                        trade_id=trade_id,
+                        direction=s.bk_dir,
+                        entry_price=fill_price,
+                        stop_price=stop_px,
+                        r_distance=r_dist,
+                        initial_units=units,
+                        remaining_units=units,
+                    )
+                    self._log(
+                        sym,
+                        f"ORDER FILLED ({side_label}): {units} units @ {fill_price:.{cfg.price_decimals}f} | "
+                        f"Stop: {stop_px:.{cfg.price_decimals}f} | 1R: {r_dist:.{cfg.price_decimals}f} | "
+                        f"Risk: ${risk_usd:,.2f} | Trade ID: {trade_id}",
+                    )
+            elif last_5m_close_min > max_cf_min:
+                s.state = 6
+                self._log(sym, "Breakout NOT confirmed: 5m candle closed back inside range.")

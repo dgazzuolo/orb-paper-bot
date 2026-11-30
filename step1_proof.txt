@@ -1,0 +1,36 @@
+==================================================================
+DayTradeDan Trading Desk — STEP 1 connection check
+Run at: Sun Nov 29 2026 19:26 EST   Mode: PAPER ONLY
+==================================================================
+1) PAPER-ONLY GUARD
+   PASS  Broker URL in use: https://paper-api.alpaca.markets (Alpaca PAPER)
+   PASS  Self-test: a non-paper URL is refused.
+   PASS  No live trading URL anywhere in the project files.
+
+2) ALPACA PAPER ACCOUNT + MARKET CLOCK
+   Account status: ACTIVE
+   Equity:         $100000
+   Buying power:   $400000
+   Trading blocked: False
+   Market is open now: NO
+   Broker time:  2026-11-29T19:26:16.071881829-05:00
+   Next open:    2026-11-30T09:30:00-05:00
+   Next close:   2026-11-30T16:00:00-05:00
+
+3) VIX (Yahoo Finance ^VIX, 15m bars — unofficial, may be delayed)
+   VIX: 23.81  (last 15m bar starting Fri Nov 27 2026 13:15 EST)
+   Yahoo's latest quote: 23.81 at Fri Nov 27 2026 13:15 EST
+
+4) THIS WEEK'S USD HIGH-IMPACT EVENTS (Forex Factory)
+   Data fetched: Sun Nov 29 2026 18:38 EST (local cache (fetched within the last hour))
+   - Fri Dec 04 08:30 EST  Average Hourly Earnings m/m
+   - Fri Dec 04 08:30 EST  Non-Farm Employment Change
+   - Fri Dec 04 08:30 EST  Unemployment Rate
+
+Risk limits loaded from risk.py:
+   per trade 0.3% of balance | per day 1% of balance | max 3 trades/day | stop -1% | take 30% at 0.25R, 30% at 0.5R, 30% at 1R | runner 10% to 15:55 ET
+   daily drawdown 4% | total drawdown 10% | flatten at 15:55 ET | long only
+   1R = $ lost if the stop is hit (qty x (entry fill - stop)); a tier is reached when profit $ = k x 1R
+   fractional shares: ON
+Keys/tokens were read from .env only and were not printed.
+==================================================================
