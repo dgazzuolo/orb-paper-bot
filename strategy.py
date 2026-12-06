@@ -154,6 +154,15 @@ class ORBStrategyEngine:
                 else pos.entry_price - BE_TRIGGER_R * pos.r_distance
             )
             be_hit = (bar_high >= be_trigger_px) if pos.direction == 1 else (bar_low <= be_trigger_px)
+            if not be_hit:
+                # Check the live quote every poll so the stop moves as soon as 1R trades,
+                # not only after the next 5m candle completes. Use the exit side of the book.
+                try:
+                    quote = self.client.get_pricing(sym)
+                    live_px = quote["bid"] if pos.direction == 1 else quote["ask"]
+                    be_hit = (live_px >= be_trigger_px) if pos.direction == 1 else (live_px <= be_trigger_px)
+                except Exception as exc:
+                    self._log(sym, f"Live price check for break-even failed: {exc}")
             if be_hit:
                 self.client.update_trade_stop_loss(
                     pos.trade_id, pos.entry_price, price_decimals=cfg.price_decimals
