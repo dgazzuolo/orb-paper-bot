@@ -3,11 +3,37 @@ from datetime import datetime
 from typing import Any, Dict, List
 import pytz
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from dotenv import load_dotenv
 
 load_dotenv()
 
 NY_TZ = pytz.timezone("America/New_York")
+
+
+def build_resilient_session(token: str) -> requests.Session:
+    session = requests.Session()
+    session.headers.update(
+        {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+    )
+
+    retry_strategy = Retry(
+        total=3,
+        connect=3,
+        read=3,
+        backoff_factor=0.5,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET"],
+        raise_on_status=False,
+    )
+    adapter = HTTPAdapter(max_retries=retry_strategy, pool_connections=4, pool_maxsize=4)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
 
 
 class OandaPracticeClient:
@@ -25,17 +51,18 @@ class OandaPracticeClient:
             )
 
         self.base_url = "https://api-fxpractice.oanda.com/v3"
-        self.session = requests.Session()
-        self.session.headers.update(
-            {
-                "Authorization": f"Bearer {self.token}",
-                "Content-Type": "application/json",
-            }
-        )
+        self.session = build_resilient_session(self.token)
 
     def _request(self, method: str, path: str, **kwargs: Any) -> Dict[str, Any]:
         url = f"{self.base_url}{path}"
-        resp = self.session.request(method, url, timeout=15, **kwargs)
+        try:
+            resp = self.session.request(method, url, timeout=15, **kwargs)
+        except requests.exceptions.ConnectionError:
+            # Rebuild session once if OANDA closed an idle keep-alive socket (WinError 10054)
+            self.session.close()
+            self.session = build_resilient_session(self.token)
+            resp = self.session.request(method, url, timeout=15, **kwargs)
+
         if not resp.ok:
             raise RuntimeError(f"OANDA API error {resp.status_code} on {path}: {resp.text}")
         return resp.json()

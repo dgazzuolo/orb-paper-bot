@@ -1,4 +1,62 @@
 import math
+
+
+# OANDA US 50:1 leverage -> 2% (0.02) initial margin requirement
+OANDA_LEVERAGE = 50.0
+MARGIN_SAFETY_UTILIZATION = 0.85  # Use at most 85% of available margin across open trades
+
+
+def calculate_position_units(
+    instrument: str,
+    entry_price: float,
+    stop_price: float,
+    account_equity: float,
+    risk_pct: float = 0.005,
+    margin_available: float | None = None,
+    leverage: float = OANDA_LEVERAGE,
+    min_units: int = 1000,
+) -> int:
+    """
+    Calculate exact OANDA position size in whole units with:
+      1. Accurate quote-to-USD stop-loss valuation (including USD_JPY).
+      2. 50x OANDA leverage margin ceiling.
+      3. Multiples of 10 units so 30/30/30/10 partial exits divide cleanly.
+    """
+    stop_distance = abs(entry_price - stop_price)
+    if entry_price <= 0 or stop_distance <= 0 or account_equity <= 0:
+        return 0
+
+    risk_usd = account_equity * risk_pct
+
+    # 1. Exact USD loss per 1 unit if stop_price is hit
+    if instrument.endswith("_USD"):
+        # Quote currency is USD (EUR_USD, GBP_USD)
+        usd_risk_per_unit = stop_distance
+        usd_notional_per_unit = entry_price
+    elif instrument.startswith("USD_"):
+        # Base currency is USD (USD_JPY): convert JPY stop distance into USD
+        usd_risk_per_unit = stop_distance / entry_price
+        usd_notional_per_unit = 1.0
+    else:
+        usd_risk_per_unit = stop_distance
+        usd_notional_per_unit = entry_price
+
+    raw_risk_units = risk_usd / usd_risk_per_unit
+
+    # 2. Enforce 50x OANDA margin ceiling
+    usable_margin = margin_available if (margin_available is not None and margin_available > 0) else account_equity
+    max_buying_power_usd = usable_margin * leverage * MARGIN_SAFETY_UTILIZATION
+    max_margin_units = max_buying_power_usd / usd_notional_per_unit
+
+    final_units = min(raw_risk_units, max_margin_units)
+
+    # Round down to nearest 10 units so 30% / 30% / 30% / 10% tranches execute cleanly
+    sized_units = int(math.floor(final_units / 10.0) * 10)
+
+    if sized_units < min_units:
+        return 0
+
+    return sized_units
 from dataclasses import dataclass
 from typing import Tuple
 
