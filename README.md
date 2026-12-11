@@ -3,6 +3,7 @@
 Automated paper-trading engine implementing a **15-minute Opening Range Breakout + 5-minute Confirmation** strategy on OANDA's v20 Practice API, with strict risk controls, partial profit scale-outs, SQLite state persistence, and daily email summaries.
 
 ## Strategy & Risk Rules
+- **Instruments (`SYMBOLS` in `config.py`):** EUR_USD, GBP_USD, USD_JPY, AUD_USD, NZD_USD, USD_CAD, USD_CHF, EUR_GBP, EUR_JPY, GBP_JPY. The web HUD shows every pair listed there (keys 1–9, then 0 for the 10th). The daily trade limit and risk cap are shared across all pairs; when several confirm at once, pairs earlier in the list are tried first.
 - **Session Window (`America/New_York`):**
   - **08:00–09:30 ET:** Builds Opening Range (`rangeHi`, `rangeLo`, `rangeMid`) from 15m candle closes.
   - **09:45 ET:** Evaluates 15m breakout close above `rangeHi` (Long) or below `rangeLo` (Short).

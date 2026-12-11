@@ -98,6 +98,22 @@ class OandaPracticeClient:
             "spread": ask - bid,
         }
 
+    def get_pricing_many(self, instruments: List[str]) -> Dict[str, Dict[str, float]]:
+        """One request for several instruments: {instrument: {bid, ask, mid, spread}}."""
+        data = self._request(
+            "GET",
+            f"/accounts/{self.account_id}/pricing",
+            params={"instruments": ",".join(instruments)},
+        )
+        out: Dict[str, Dict[str, float]] = {}
+        for p in data.get("prices", []):
+            if not p.get("bids") or not p.get("asks"):
+                continue
+            bid = float(p["bids"][0]["price"])
+            ask = float(p["asks"][0]["price"])
+            out[p["instrument"]] = {"bid": bid, "ask": ask, "mid": (bid + ask) / 2.0, "spread": ask - bid}
+        return out
+
     def get_candles(
         self,
         instrument: str,

@@ -162,6 +162,8 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
       font-size: 10.5px;
       letter-spacing: 0.09em;
       color: var(--muted);
@@ -421,15 +423,15 @@
       margin-top: 4px;
     }
 
-    .pair-tabs { display: flex; gap: 6px; }
+    .pair-tabs { display: flex; gap: 4px; flex-wrap: wrap; }
     .pair-tab {
       background: var(--panel-2);
       color: var(--muted);
       border: 1px solid var(--border);
       border-radius: 6px;
-      padding: 4px 9px;
+      padding: 3px 6px;
       font-family: inherit;
-      font-size: 11px;
+      font-size: 10px;
       font-weight: 700;
       cursor: pointer;
       transition: all 0.15s ease;
@@ -771,7 +773,7 @@
             <span style="color:var(--muted);">ORB BREAKOUT PROXIMITY</span>
             <span style="color:var(--amber);font-size:10px;">NEAREST H/L</span>
           </div>
-          <div id="proxContainer"></div>
+          <div id="proxContainer" style="max-height:180px;overflow-y:auto;"></div>
         </div>
 
         <div class="gauge-box">
@@ -807,9 +809,8 @@
     <div class="card">
       <div class="card-header">
         <div class="pair-tabs" id="pairTabs">
-          <button class="pair-tab active" data-pair="EUR_USD">1 · EUR_USD</button>
-          <button class="pair-tab" data-pair="GBP_USD">2 · GBP_USD</button>
-          <button class="pair-tab" data-pair="USD_JPY">3 · USD_JPY</button>
+          <!-- Built from the pair list in config.py (sent by web_hud.py as data.pairs) -->
+          <button class="pair-tab active" data-pair="EUR_USD">1·EUR/USD</button>
         </div>
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="orb-quality-pill" id="orbQualityBadge">ORB: —</span>
@@ -838,7 +839,7 @@
     <div class="card">
       <div class="card-header">
         <span>MULTI-PAIR ORB &amp; 30/30/30/10 REGISTER</span>
-        <span>CLICK OR [1/2/3]</span>
+        <span>CLICK OR [1-9, 0]</span>
       </div>
       <div class="tape-list" id="tapeList"></div>
     </div>
@@ -911,14 +912,16 @@
     crtBtn.addEventListener("click", toggleCrt);
 
     // ============================================================
-    // KEYBOARD SHORTCUTS (#3): 1/2/3 PAIRS, F FOCUS, M MUTE, S SIM, T THEME, C CRT
+    // KEYBOARD SHORTCUTS (#3): 1-9 PAIRS, F FOCUS, M MUTE, S SIM, T THEME, C CRT
     // ============================================================
     window.addEventListener("keydown", (e) => {
       if (e.target && ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName)) return;
       const k = e.key.toLowerCase();
-      if (k === "1") selectPairFromTape("EUR_USD");
-      else if (k === "2") selectPairFromTape("GBP_USD");
-      else if (k === "3") selectPairFromTape("USD_JPY");
+      if (/^[0-9]$/.test(k)) {
+        // 1-9 select pairs 1-9; 0 selects pair 10
+        const sym = pairList[k === "0" ? 9 : parseInt(k, 10) - 1];
+        if (sym) selectPairFromTape(sym);
+      }
       else if (k === "f") toggleFocusMode();
       else if (k === "m") soundToggleBtn.click();
       else if (k === "s") simDrawer.classList.toggle("open");
@@ -1178,14 +1181,20 @@
       }
     }
 
-    document.querySelectorAll(".pair-tab").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        selectedPair = btn.dataset.pair;
-        document.querySelectorAll(".pair-tab").forEach((b) =>
-          b.classList.toggle("active", b.dataset.pair === selectedPair)
-        );
-        refreshTelemetry();
-      });
+    // Pair tabs are rebuilt from data.pairs (config.py SYMBOLS); one delegated click handler.
+    let pairList = ["EUR_USD"];
+    function renderPairTabs(pairs) {
+      if (!Array.isArray(pairs) || !pairs.length || pairs.join() === pairList.join()) return;
+      pairList = pairs.slice();
+      if (!pairList.includes(selectedPair)) selectedPair = pairList[0];
+      document.getElementById("pairTabs").innerHTML = pairList.map((p, i) => `
+        <button class="pair-tab${p === selectedPair ? " active" : ""}" data-pair="${p}"
+                title="${p}${i < 10 ? ` [${(i + 1) % 10}]` : ""}">${i < 10 ? ((i + 1) % 10) + "·" : ""}${p.replace("_", "/")}</button>
+      `).join("");
+    }
+    document.getElementById("pairTabs").addEventListener("click", (e) => {
+      const btn = e.target.closest(".pair-tab");
+      if (btn) selectPairFromTape(btn.dataset.pair);
     });
 
     function buildSpherePoints(total) {
@@ -1613,6 +1622,7 @@
         const res = await fetch(`/api/state?pair=${encodeURIComponent(selectedPair)}`);
         const data = await res.json();
         latestState = data;
+        renderPairTabs(data.pairs);
 
         const sig = data.alert_signals || {};
         if (prevSignals.trades_today !== null && sig.trades_today > prevSignals.trades_today) {

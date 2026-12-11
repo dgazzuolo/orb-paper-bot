@@ -22,6 +22,7 @@ from config import (
     LAST_ENTRY_HHMM,
     RANGE_END_HHMM,
     RANGE_START_HHMM,
+    SYMBOLS,
 )
 from strategy import compute_opening_range
 
@@ -44,12 +45,22 @@ BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "bot_state.db"
 HTML_PATH = BASE_DIR / "hud.html"
 NY_TZ = pytz.timezone("America/New_York")
-PAIRS = ["EUR_USD", "GBP_USD", "USD_JPY", ]
+PAIRS = list(SYMBOLS)  # every pair the bot trades, from config.py
+
+PRICING_TTL_S = 2.0    # live quotes (one request for all pairs)
+CANDLE_TTL_S = 10.0    # 5m chart candles (selected pair only)
+RANGE_TTL_S = 60.0     # 15m opening-range calc (changes every 15 min)
 
 _OANDA_CLIENT = None
-_PAIR_CACHE: dict = {}
+_PRICING_CACHE: dict = {"ts": 0.0, "data": {}}
+_RANGE_CACHE: dict = {}
+_CANDLE_CACHE: dict = {}
 _SPREAD_HISTORY: dict = {p: [] for p in PAIRS}
 _LAST_LATENCY_MS: int = 0
+
+
+def _pip_mult(instrument: str) -> float:
+    return 1.0 / SYMBOLS[instrument].pip_size
 
 
 def get_oanda_client():
@@ -62,26 +73,92 @@ def get_oanda_client():
     return _OANDA_CLIENT
 
 
-def get_pair_market_data(instrument: str) -> dict:
-    global _LAST_LATENCY_MS
-    if instrument not in PAIRS:
-        instrument = "EUR_USD"
+def _fetch_range_fields(client, instrument: str, pip_mult: float) -> dict:
+    """
+    Opening range computed the SAME way the bot does (08:00-09:30 ET, 15m closes) via
+    strategy.compute_opening_range. Used as a fallback when the bot isn't running;
+    build_telemetry_payload overrides it with the bot's own saved state.
+    """
+    fields: dict = {}
+    m15 = client.get_candles(instrument=instrument, granularity="M15", count=500, only_complete=True)
+    days = sorted(
+        {
+            c["time_ny"].strftime("%Y-%m-%d")
+            for c in m15
+            if RANGE_START_MIN <= c["time_ny"].hour * 60 + c["time_ny"].minute < RANGE_END_MIN
+        }
+    )
+    ranges = {}
+    for d in days:
+        hi, lo = compute_opening_range(m15, d)
+        if hi is not None:
+            ranges[d] = (hi, lo)
+    if ranges:
+        latest_day = days[-1]
+        orb_h, orb_l = ranges[latest_day]
+        fields["orb_high"] = orb_h
+        fields["orb_low"] = orb_l
+        fields["orb_date"] = latest_day
+        # Compare against previous days only (today's range may still be building)
+        prev = [(h - l) * pip_mult for d, (h, l) in ranges.items() if d != latest_day]
+        fields["orb_avg_pips"] = round(sum(prev) / len(prev), 1) if prev else None
 
-    now_ts = datetime.now().timestamp()
-    cached = _PAIR_CACHE.get(instrument)
-    if cached and (now_ts - cached["ts"]) < 10.0:
-        return cached["data"]
+        # Same 09:45 ET 15m breakout-close rule the bot uses
+        bk = [
+            c for c in m15
+            if c["time_ny"].strftime("%Y-%m-%d") == latest_day
+            and c["time_ny"].hour * 60 + c["time_ny"].minute + 15 == BK_CLOSE_MIN
+        ]
+        if bk:
+            close_px = bk[-1]["close"]
+            fields["calc_bk_dir"] = 1 if close_px > orb_h else (-1 if close_px < orb_l else 0)
+    return fields
+
+
+def get_all_pricing() -> dict:
+    """Live quotes for every pair in ONE OANDA request (cached briefly)."""
+    global _LAST_LATENCY_MS
+    now_ts = time.time()
+    if _PRICING_CACHE["data"] and now_ts - _PRICING_CACHE["ts"] < PRICING_TTL_S:
+        return _PRICING_CACHE["data"]
+    client = get_oanda_client()
+    if client is None:
+        return {}
+    try:
+        t0 = time.perf_counter()
+        quotes = client.get_pricing_many(PAIRS)
+        _LAST_LATENCY_MS = max(1, int(round((time.perf_counter() - t0) * 1000)))
+    except Exception:
+        return _PRICING_CACHE["data"] or {}
+    for p, px in quotes.items():
+        hist = _SPREAD_HISTORY.setdefault(p, [])
+        hist.append(round(px["spread"] * _pip_mult(p), 2))
+        if len(hist) > 30:
+            del hist[0]
+    _PRICING_CACHE.update(ts=now_ts, data=quotes)
+    return quotes
+
+
+def get_pair_market_data(instrument: str, pricing: dict | None = None, include_candles: bool = False) -> dict:
+    """
+    Market snapshot for one pair. The 15m range data is cached for RANGE_TTL_S (it only
+    changes every 15 minutes) and the 5m chart candles are fetched only for the pair
+    being charted, so watching 9 pairs stays light on OANDA requests.
+    """
+    if instrument not in PAIRS:
+        instrument = PAIRS[0]
 
     client = get_oanda_client()
-    dec = 3 if instrument.endswith("JPY") else 5
-    pip_mult = 100.0 if dec == 3 else 10000.0
+    dec = SYMBOLS[instrument].price_decimals
+    pip_mult = _pip_mult(instrument)
+    now_ts = time.time()
 
     data = {
         "instrument": instrument,
         "candles": [],
-        "pricing": None,
-        "spread_pips": None,
-        "spread_history": _SPREAD_HISTORY[instrument][-24:],
+        "pricing": pricing,
+        "spread_pips": round(pricing["spread"] * pip_mult, 2) if pricing else None,
+        "spread_history": list(_SPREAD_HISTORY.get(instrument, [])[-24:]),
         "orb_high": None,
         "orb_low": None,
         "orb_date": None,
@@ -95,77 +172,46 @@ def get_pair_market_data(instrument: str) -> dict:
         "decimals": dec,
     }
 
-    if client is not None:
+    if client is None:
+        return data
+
+    cached_range = _RANGE_CACHE.get(instrument)
+    if cached_range and now_ts - cached_range["ts"] < RANGE_TTL_S:
+        data.update(cached_range["data"])
+    else:
         try:
-            t0 = time.perf_counter()
-            px = client.get_pricing(instrument)
-            _LAST_LATENCY_MS = max(1, int(round((time.perf_counter() - t0) * 1000)))
-            data["pricing"] = px
-            sp_pips = round(px["spread"] * pip_mult, 2)
-            data["spread_pips"] = sp_pips
-            hist = _SPREAD_HISTORY[instrument]
-            hist.append(sp_pips)
-            if len(hist) > 30:
-                del hist[0]
-            data["spread_history"] = list(hist)
+            fields = _fetch_range_fields(client, instrument, pip_mult)
+            _RANGE_CACHE[instrument] = {"ts": now_ts, "data": fields}
+            data.update(fields)
         except Exception:
-            pass
+            if cached_range:
+                data.update(cached_range["data"])
 
-        try:
-            # Opening range computed the SAME way the bot does (08:00-09:30 ET, 15m closes)
-            # via strategy.compute_opening_range. Used as a fallback when the bot isn't
-            # running; build_telemetry_payload overrides it with the bot's own saved state.
-            m15 = client.get_candles(instrument=instrument, granularity="M15", count=500, only_complete=True)
-            days = sorted(
-                {
-                    c["time_ny"].strftime("%Y-%m-%d")
-                    for c in m15
-                    if RANGE_START_MIN <= c["time_ny"].hour * 60 + c["time_ny"].minute < RANGE_END_MIN
-                }
-            )
-            ranges = {}
-            for d in days:
-                hi, lo = compute_opening_range(m15, d)
-                if hi is not None:
-                    ranges[d] = (hi, lo)
-            if ranges:
-                latest_day = days[-1]
-                orb_h, orb_l = ranges[latest_day]
-                data["orb_high"] = orb_h
-                data["orb_low"] = orb_l
-                data["orb_date"] = latest_day
-                # Compare against previous days only (today's range may still be building)
-                prev = [(h - l) * pip_mult for d, (h, l) in ranges.items() if d != latest_day]
-                data["orb_avg_pips"] = round(sum(prev) / len(prev), 1) if prev else None
-
-                # Same 09:45 ET 15m breakout-close rule the bot uses
-                bk = [
-                    c for c in m15
-                    if c["time_ny"].strftime("%Y-%m-%d") == latest_day
-                    and c["time_ny"].hour * 60 + c["time_ny"].minute + 15 == BK_CLOSE_MIN
+    if include_candles:
+        cached_c = _CANDLE_CACHE.get(instrument)
+        if cached_c and now_ts - cached_c["ts"] < CANDLE_TTL_S:
+            data["candles"] = cached_c["data"]
+        else:
+            try:
+                raw = client.get_candles(instrument=instrument, granularity="M5", count=36, only_complete=False)
+                candles = [
+                    {
+                        "time": c["time_ny"].strftime("%H:%M"),
+                        "date": c["time_ny"].strftime("%Y-%m-%d"),
+                        "min": c["time_ny"].hour * 60 + c["time_ny"].minute,
+                        "o": c["open"],
+                        "h": c["high"],
+                        "l": c["low"],
+                        "c": c["close"],
+                    }
+                    for c in raw
                 ]
-                if bk:
-                    close_px = bk[-1]["close"]
-                    data["calc_bk_dir"] = 1 if close_px > orb_h else (-1 if close_px < orb_l else 0)
+                _CANDLE_CACHE[instrument] = {"ts": now_ts, "data": candles}
+                data["candles"] = candles
+            except Exception:
+                if cached_c:
+                    data["candles"] = cached_c["data"]
 
-            raw = client.get_candles(instrument=instrument, granularity="M5", count=36, only_complete=False)
-            data["candles"] = [
-                {
-                    "time": c["time_ny"].strftime("%H:%M"),
-                    "date": c["time_ny"].strftime("%Y-%m-%d"),
-                    "min": c["time_ny"].hour * 60 + c["time_ny"].minute,
-                    "o": c["open"],
-                    "h": c["high"],
-                    "l": c["low"],
-                    "c": c["close"],
-                }
-                for c in raw
-            ]
-        except Exception:
-            if cached:
-                return cached["data"]
-
-    _PAIR_CACHE[instrument] = {"ts": now_ts, "data": data}
     return data
 
 
@@ -190,8 +236,7 @@ def apply_bot_state(market: dict, bot_row: dict, now_ny: datetime) -> dict:
     own (bot-identical) range calculation when the bot has no row for today.
     """
     m = dict(market)
-    dec = m["decimals"]
-    pip_mult = 100.0 if dec == 3 else 10000.0
+    pip_mult = _pip_mult(m["instrument"])
     today = now_ny.strftime("%Y-%m-%d")
 
     bot_today = bool(bot_row) and bot_row.get("session_date") == today
@@ -370,7 +415,7 @@ def build_monte_carlo_fan(current_nav: float, starting_eq: float, history_rows: 
     }
 
 
-def build_telemetry_payload(selected_pair: str = "EUR_USD") -> dict:
+def build_telemetry_payload(selected_pair: str = PAIRS[0]) -> dict:
     global _LAST_LATENCY_MS
     now_ny = datetime.now(NY_TZ)
     db = read_risk_state()
@@ -432,10 +477,18 @@ def build_telemetry_payload(selected_pair: str = "EUR_USD") -> dict:
         engine_mode = "IN_TRADE"
 
     bot_states = read_bot_pair_states()
+    if selected_pair not in PAIRS:
+        selected_pair = PAIRS[0]
+    quotes = get_all_pricing()
     pair_snapshots = {
-        p: apply_bot_state(get_pair_market_data(p), bot_states.get(p), now_ny) for p in PAIRS
+        p: apply_bot_state(
+            get_pair_market_data(p, quotes.get(p), include_candles=(p == selected_pair)),
+            bot_states.get(p),
+            now_ny,
+        )
+        for p in PAIRS
     }
-    active_market = pair_snapshots.get(selected_pair, pair_snapshots["EUR_USD"])
+    active_market = pair_snapshots[selected_pair]
     bot_live = any(s["bot_live"] for s in pair_snapshots.values())
     bots_today = [s["bot"] for s in pair_snapshots.values() if s.get("bot")]
     open_bot_positions = [b for b in bots_today if b.get("pos_status") == "OPEN"]
@@ -566,7 +619,7 @@ def build_telemetry_payload(selected_pair: str = "EUR_USD") -> dict:
         f"RISK_STATE [{session_date}]: NAV ${live_nav:,.2f} · TRADES {trades_today} · OPEN {open_trade_count} · "
         f"RISK ${risk_used_usd:.2f}/${daily_risk_cap_usd:.0f} · HALTED={daily_halted}"
     )
-    ribbon_items.append("SHORTCUTS: [1/2/3] PAIR · [F] FOCUS MODE · [S] SIMULATOR · [M] CHIME · [T] THEME · [C] CRT")
+    ribbon_items.append("SHORTCUTS: [1-9, 0] PAIR · [F] FOCUS MODE · [S] SIMULATOR · [M] CHIME · [T] THEME · [C] CRT")
 
     any_breakout = any(pair_snapshots[p]["breakout_active"] for p in PAIRS)
 
@@ -579,6 +632,7 @@ def build_telemetry_payload(selected_pair: str = "EUR_USD") -> dict:
         "oanda_connected": oanda_ok,
         "latency_ms": _LAST_LATENCY_MS,
         "selected_pair": active_market["instrument"],
+        "pairs": PAIRS,
         "countdown": compute_session_countdown(now_ny),
         "alert_signals": {
             "open_trades": open_trade_count,
@@ -610,7 +664,7 @@ class HudHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/api/state":
             qs = parse_qs(parsed.query)
-            pair = qs.get("pair", ["EUR_USD"])[0]
+            pair = qs.get("pair", [PAIRS[0]])[0]
             payload = json.dumps(build_telemetry_payload(pair)).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")

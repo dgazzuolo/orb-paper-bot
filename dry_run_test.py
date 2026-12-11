@@ -295,9 +295,54 @@ def test_pair_state_persistence_and_restore() -> None:
     print("  Saved -> reloaded -> restored open trade (TP2 still fired after restart); HUD shows bot range.\n")
 
 
+def test_all_pairs_usd_risk() -> None:
+    print("=== 5. ALL PAIRS: QUOTE->USD CONVERSION & 0.3% RISK SIZING CHECK ===")
+    from broker_oanda import OandaPracticeClient
+
+    # Mid prices for every pair the bot can need (OANDA has no JPY_USD / CHF_USD / CAD_USD)
+    mids = {
+        "EUR_USD": 1.0800, "GBP_USD": 1.2700, "USD_JPY": 150.00, "AUD_USD": 0.6600,
+        "NZD_USD": 0.6000, "USD_CAD": 1.3600, "USD_CHF": 0.8800, "EUR_GBP": 0.8500,
+        "EUR_JPY": 162.00, "GBP_JPY": 190.50,
+    }
+
+    client = object.__new__(OandaPracticeClient)  # no network / .env needed
+
+    def fake_pricing(instrument):
+        if instrument not in mids:
+            raise RuntimeError(f"OANDA API error 400: Invalid instrument {instrument}")
+        m = mids[instrument]
+        return {"bid": m, "ask": m, "mid": m, "spread": 0.0}
+
+    client.get_pricing = fake_pricing
+
+    assert set(config.SYMBOLS) == set(mids), "test needs a price for every configured pair"
+    acct = risk.AccountRiskState()  # $15,000 -> 0.3% = $45 max risk per trade
+    for sym, cfg in config.SYMBOLS.items():
+        usd_per_unit = client.get_usd_conversion_rate(sym)
+        entry = mids[sym]
+        range_mid = entry - 20 * cfg.pip_size  # long trade, stop ~23 pips away incl. 3-pip buffer
+        ok, units, stop, risk_usd, reason = acct.calculate_position(
+            direction=1, entry_price=entry, range_mid=range_mid, spread_px=0.0,
+            pip_size=cfg.pip_size, buffer_pips=cfg.buffer_pips, usd_per_price_unit=usd_per_unit,
+            min_units=cfg.min_units,
+        )
+        assert ok, f"{sym}: {reason}"
+        # Independently computed USD loss at the stop must be <= $45 and close to it
+        quote = sym.split("_")[1]
+        quote_to_usd = 1.0 if quote == "USD" else (
+            mids[f"{quote}_USD"] if f"{quote}_USD" in mids else 1.0 / mids[f"USD_{quote}"]
+        )
+        true_loss = units * (entry - stop) * quote_to_usd
+        assert 44.0 <= true_loss <= 45.0 + 1e-6, f"{sym}: loss at stop ${true_loss:.2f}"
+        print(f"  {sym}: {units:>7} units | stop {entry - stop:.{cfg.price_decimals}f} away | loss at stop ${true_loss:.2f}")
+    print()
+
+
 if __name__ == "__main__":
     test_risk_gates()
     test_scale_out_and_be()
     test_engine_tp_ladder()
     test_pair_state_persistence_and_restore()
+    test_all_pairs_usd_risk()
     print("ALL DRY-RUN ASSERTIONS PASSED.")

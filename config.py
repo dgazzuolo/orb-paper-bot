@@ -15,7 +15,18 @@ SYMBOLS: Dict[str, SymbolConfig] = {
     "EUR_USD": SymbolConfig(instrument="EUR_USD", pip_size=0.0001, price_decimals=5, buffer_pips=3.0),
     "GBP_USD": SymbolConfig(instrument="GBP_USD", pip_size=0.0001, price_decimals=5, buffer_pips=3.0),
     "USD_JPY": SymbolConfig(instrument="USD_JPY", pip_size=0.01, price_decimals=3, buffer_pips=3.0),
+    # Other USD majors
+    "AUD_USD": SymbolConfig(instrument="AUD_USD", pip_size=0.0001, price_decimals=5, buffer_pips=3.0),
+    "NZD_USD": SymbolConfig(instrument="NZD_USD", pip_size=0.0001, price_decimals=5, buffer_pips=3.0),
+    "USD_CAD": SymbolConfig(instrument="USD_CAD", pip_size=0.0001, price_decimals=5, buffer_pips=3.0),
+    "USD_CHF": SymbolConfig(instrument="USD_CHF", pip_size=0.0001, price_decimals=5, buffer_pips=3.0),
+    # EUR crosses (no USD leg: position size uses a live quote->USD conversion rate)
+    "EUR_GBP": SymbolConfig(instrument="EUR_GBP", pip_size=0.0001, price_decimals=5, buffer_pips=3.0),
+    "EUR_JPY": SymbolConfig(instrument="EUR_JPY", pip_size=0.01, price_decimals=3, buffer_pips=3.0),
+    # GBP cross
+    "GBP_JPY": SymbolConfig(instrument="GBP_JPY", pip_size=0.01, price_decimals=3, buffer_pips=3.0),
 }
+# The web HUD shows every pair listed here, in this order (keys 1-9, then 0, select them).
 
 # Session & Strategy Timing (America/New_York)
 TIMEZONE = "America/New_York"
