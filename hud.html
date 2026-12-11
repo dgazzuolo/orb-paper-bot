@@ -673,9 +673,17 @@
       <label><span>RISK PER TRADE</span><strong id="simRiskLbl">0.50%</strong></label>
       <input type="range" id="simRiskSlider" min="0.25" max="2.00" step="0.25" value="0.50" />
     </div>
+    <p style="font-size:10px;color:var(--muted);line-height:1.45;">
+      Ladder: 30% @ +1R · 30% @ +1.5R · 30% @ +2R. Stop moves to entry at +1R.
+      The 10% runner has no target — it exits at break-even (0R) or the 15:55 ET flatten.
+    </p>
     <div class="sim-field">
-      <label><span>RUNNER TARGET (10% LEG)</span><strong id="simRunnerLbl">+3.0R</strong></label>
-      <input type="range" id="simRunnerSlider" min="1.5" max="6.0" step="0.5" value="3.0" />
+      <label><span>RUNNER HELD TO 15:55 EOD</span><strong id="simRunnerLbl">0%</strong></label>
+      <input type="range" id="simRunnerSlider" min="0" max="100" step="10" value="0" />
+    </div>
+    <div class="sim-field">
+      <label><span>RUNNER R AT EOD FLATTEN</span><strong id="simRunnerEodLbl">+3.0R</strong></label>
+      <input type="range" id="simRunnerEodSlider" min="2.0" max="6.0" step="0.5" value="3.0" />
     </div>
     <div class="sim-field">
       <label><span>TREND / SCALE HIT RATE</span><strong id="simHitLbl">60%</strong></label>
@@ -918,6 +926,7 @@
     const simCloseBtn = document.getElementById("simCloseBtn");
     const simRiskSlider = document.getElementById("simRiskSlider");
     const simRunnerSlider = document.getElementById("simRunnerSlider");
+    const simRunnerEodSlider = document.getElementById("simRunnerEodSlider");
     const simHitSlider = document.getElementById("simHitSlider");
     const simResetBtn = document.getElementById("simResetBtn");
 
@@ -925,22 +934,29 @@
 
     function syncSimLabels() {
       document.getElementById("simRiskLbl").textContent = `${parseFloat(simRiskSlider.value).toFixed(2)}%`;
-      document.getElementById("simRunnerLbl").textContent = `+${parseFloat(simRunnerSlider.value).toFixed(1)}R`;
+      document.getElementById("simRunnerLbl").textContent = `${simRunnerSlider.value}%`;
+      document.getElementById("simRunnerEodLbl").textContent = `+${parseFloat(simRunnerEodSlider.value).toFixed(1)}R`;
       document.getElementById("simHitLbl").textContent = `${simHitSlider.value}%`;
     }
 
     function computeWhatIfMonteCarlo(baseNav) {
       const riskPct = parseFloat(simRiskSlider.value) / 100.0;
-      const runnerR = parseFloat(simRunnerSlider.value);
+      const runnerEodShare = parseInt(simRunnerSlider.value, 10) / 100.0;
+      const runnerEodR = parseFloat(simRunnerEodSlider.value);
       const hitRate = parseInt(simHitSlider.value, 10) / 100.0;
       const unitRisk = Math.max(10, baseNav * riskPct);
 
-      const fullWinR = 0.30 * 1.0 + 0.30 * 1.5 + 0.30 * 2.0 + 0.10 * runnerR;
-      const partialWinR = 0.30 * 1.0 + 0.30 * 1.5 + 0.40 * 0.05;
+      // Ladder mirrors config.py TP_LEVELS. Break-even stop sits at entry (0R) from +1R on,
+      // so anything left after the last TP hit exits at 0R unless the runner survives to EOD.
+      const tp1OnlyR = 0.30 * 1.0;                                      // TP1, rest stopped at BE
+      const tp2R = 0.30 * 1.0 + 0.30 * 1.5;                             // TP1+TP2, rest stopped at BE
+      const runnerExpR = runnerEodShare * runnerEodR;                   // runner: EOD flatten or BE (0R)
+      const fullWinR = 0.30 * 1.0 + 0.30 * 1.5 + 0.30 * 2.0 + 0.10 * runnerExpR;
+      const winOutcomes = [tp1OnlyR, tp2R, fullWinR];
       const winsCount = Math.max(1, Math.round(hitRate * 20));
       const pool = [];
       for (let i = 0; i < winsCount; i++) {
-        pool.push(i % 2 === 0 ? fullWinR : partialWinR);
+        pool.push(winOutcomes[i % winOutcomes.length]);
       }
       while (pool.length < 20) pool.push(-1.0);
 
@@ -1001,12 +1017,14 @@
     simCloseBtn.addEventListener("click", () => simDrawer.classList.remove("open"));
     simRiskSlider.addEventListener("input", onSimInput);
     simRunnerSlider.addEventListener("input", onSimInput);
+    simRunnerEodSlider.addEventListener("input", onSimInput);
     simHitSlider.addEventListener("input", onSimInput);
     simResetBtn.addEventListener("click", () => {
       simActive = false;
       simToggleBtn.classList.remove("active");
       simRiskSlider.value = "0.50";
-      simRunnerSlider.value = "3.0";
+      simRunnerSlider.value = "0";
+      simRunnerEodSlider.value = "3.0";
       simHitSlider.value = "60";
       syncSimLabels();
       document.getElementById("mcHeaderTitle").textContent = "EXPECTANCY FAN // 20-TRADE MONTE CARLO";

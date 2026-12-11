@@ -234,7 +234,9 @@ def build_monte_carlo_fan(current_nav: float, starting_eq: float, history_rows: 
     if not realized or realized[-1] != round(base_nav, 2):
         realized.append(round(base_nav, 2))
 
-    outcomes_r = [-1.0, -1.0, -1.0, -1.0, 0.34, 0.34, 0.77, 0.77, 1.65, 1.65]
+    # Ladder: 30% @ 1R, 30% @ 1.5R, 30% @ 2R; stop to entry at 1R; 10% runner exits at BE (0R).
+    #   TP1 then BE = 0.30R | TP1+TP2 then BE = 0.75R | all three TPs, runner at BE = 1.35R
+    outcomes_r = [-1.0, -1.0, -1.0, -1.0, 0.30, 0.30, 0.75, 0.75, 1.35, 1.35]
     steps = 20
     runs = 160
     rng = random.Random(42)
@@ -347,10 +349,10 @@ def build_telemetry_payload(selected_pair: str = "EUR_USD") -> dict:
         {"label": "DAILY HALT", "state": "blocked" if daily_halted else "active"},
         {"label": "DRAWDOWN CAP", "state": "blocked" if account_blown else "active"},
         {"label": "VAR BE +1.0R", "state": "active" if open_trade_count > 0 else "armed"},
-        {"label": "LEG 1 - 30%", "state": "armed"},
-        {"label": "LEG 2 - 30%", "state": "armed"},
-        {"label": "LEG 3 - 30%", "state": "armed"},
-        {"label": "RUNNER - 10%", "state": "armed"},
+        {"label": "TP1 30% @1R", "state": "armed"},
+        {"label": "TP2 30% @1.5R", "state": "armed"},
+        {"label": "TP3 30% @2R", "state": "armed"},
+        {"label": "RUNNER 10% BE/EOD", "state": "armed"},
         {"label": "OANDA V20", "state": "active" if oanda_ok else "armed"},
     ]
 

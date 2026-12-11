@@ -28,11 +28,12 @@ LAST_ENTRY_HHMM = "11:00"
 EOD_FLATTEN_HHMM = "15:55"
 DIRECTION = "BOTH"  # "BOTH", "LONG_ONLY", or "SHORT_ONLY"
 
-# Partial Take-Profit Ladder (30% / 30% / 30% + 10% runner)
+# Partial Take-Profit Ladder: 30% @ +1R, 30% @ +1.5R, 30% @ +2R.
+# The 10% runner has no target: it closes when the break-even stop is hit or at EOD flatten.
 TP_LEVELS = [
-    {"r_multiple": 0.25, "close_fraction": 0.30},
-    {"r_multiple": 0.60, "close_fraction": 0.30},
     {"r_multiple": 1.00, "close_fraction": 0.30},
+    {"r_multiple": 1.50, "close_fraction": 0.30},
+    {"r_multiple": 2.00, "close_fraction": 0.30},
 ]
 RUNNER_FRACTION = 0.10
 

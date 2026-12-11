@@ -128,16 +128,100 @@ def test_scale_out_and_be() -> None:
     trade.scale_out_next_tranche(1.08300, "TP2 (+1.5R)")
     # Price reaches +2.0R (1.08400) -> takes third 30%
     trade.scale_out_next_tranche(1.08400, "TP3 (+2.0R)")
-    # Runner hits +3.0R (1.08600) -> closes final 10%
-    trade.scale_out_next_tranche(1.08600, "Runner (+3.0R)")
+    # Runner has no target: price falls back to entry (break-even stop) -> closes final 10% at 0R
+    trade.scale_out_next_tranche(1.08000, "Runner (break-even stop)")
 
     assert trade.be_moved is True
     assert trade.remaining_units == 0
-    assert abs(trade.realized_r - 1.65) < 1e-6, f"Unexpected realized R: {trade.realized_r}"
-    print(f"  Final Realized R: {trade.realized_r:+.3f}R (0.30*1.0 + 0.30*1.5 + 0.30*2.0 + 0.10*3.0 = +1.650R)\n")
+    assert abs(trade.realized_r - 1.35) < 1e-6, f"Unexpected realized R: {trade.realized_r}"
+    print(f"  Final Realized R: {trade.realized_r:+.3f}R (0.30*1.0 + 0.30*1.5 + 0.30*2.0 + 0.10*0.0 = +1.350R)\n")
+
+
+class _FakeClient:
+    """Minimal stand-in for OandaPracticeClient used by ORBStrategyEngine position management."""
+
+    def __init__(self, trade_id: str, units: int, bid: float, ask: float) -> None:
+        self.trade_id = trade_id
+        self.units = units
+        self.bid = bid
+        self.ask = ask
+        self.closed: list[int] = []
+        self.stop_updates: list[float] = []
+
+    def get_open_trades(self):
+        return [{"id": self.trade_id, "currentUnits": str(self.units)}] if self.units > 0 else []
+
+    def get_pricing(self, instrument):
+        return {"bid": self.bid, "ask": self.ask, "mid": (self.bid + self.ask) / 2, "spread": self.ask - self.bid}
+
+    def close_partial_trade(self, trade_id, units_to_close):
+        self.closed.append(units_to_close)
+        self.units -= units_to_close
+        return {}
+
+    def update_trade_stop_loss(self, trade_id, new_stop_price, price_decimals=5):
+        self.stop_updates.append(new_stop_price)
+        return {}
+
+
+def test_engine_tp_ladder() -> None:
+    print("=== 3. ENGINE TP LADDER (1R / 1.5R / 2R) + BE RUNNER CHECK ===")
+    from datetime import datetime, timedelta
+
+    assert [lvl["r_multiple"] for lvl in config.TP_LEVELS] == [1.0, 1.5, 2.0]
+    assert [lvl["close_fraction"] for lvl in config.TP_LEVELS] == [0.30, 0.30, 0.30]
+
+    sym = "EUR_USD"
+    cfg = config.SYMBOLS[sym]
+    entry, stop, units = 1.08000, 1.07800, 10000  # 1R = 0.00200
+    fake = _FakeClient("T1", units, bid=1.08100, ask=1.08102)  # +0.5R: nothing should fire
+    engine = strategy.ORBStrategyEngine(client=fake, risk=risk.AccountRiskState(), symbols={sym: cfg})
+    s = engine.sessions[sym]
+    entry_time = datetime.now(strategy.NY_TZ)
+    s.active_pos = strategy.ActivePosition(
+        instrument=sym, trade_id="T1", direction=1, entry_price=entry, stop_price=stop,
+        r_distance=entry - stop, initial_units=units, remaining_units=units, entry_time=entry_time,
+    )
+
+    # Pre-entry bar with a huge high must be ignored.
+    pre_bar = {"time_ny": entry_time - timedelta(minutes=5), "high": 1.09000, "low": 1.07900}
+    engine._manage_active_position(sym, cfg, pre_bar)
+    assert fake.closed == [] and fake.stop_updates == [], "Pre-entry bar must not trigger targets"
+
+    post_bar = {"time_ny": entry_time + timedelta(minutes=1), "high": 1.08100, "low": 1.08000}
+
+    # Live bid reaches +1R -> TP1 (30%) closes AND stop moves to break-even in the same poll.
+    fake.bid, fake.ask = 1.08200, 1.08202
+    engine._manage_active_position(sym, cfg, post_bar)
+    assert fake.closed == [3000], fake.closed
+    assert fake.stop_updates == [entry], fake.stop_updates
+
+    # +1.5R -> TP2
+    fake.bid, fake.ask = 1.08300, 1.08302
+    engine._manage_active_position(sym, cfg, post_bar)
+    assert fake.closed == [3000, 3000], fake.closed
+
+    # +2R -> TP3, leaving the 10% runner
+    fake.bid, fake.ask = 1.08400, 1.08402
+    engine._manage_active_position(sym, cfg, post_bar)
+    assert fake.closed == [3000, 3000, 3000], fake.closed
+    assert fake.units == 1000 and s.active_pos.remaining_units == 1000
+
+    # Runner is not closed by any further target, even far beyond 2R.
+    fake.bid, fake.ask = 1.09000, 1.09002
+    engine._manage_active_position(sym, cfg, post_bar)
+    assert fake.closed == [3000, 3000, 3000] and fake.units == 1000
+    assert fake.stop_updates == [entry], "Break-even stop should be set exactly once"
+
+    # Broker fills the break-even stop -> engine clears the position.
+    fake.units = 0
+    engine._manage_active_position(sym, cfg, post_bar)
+    assert s.active_pos is None
+    print("  TP1/TP2/TP3 closed 3000 units each at 1R/1.5R/2R; 1000-unit runner held until break-even stop.\n")
 
 
 if __name__ == "__main__":
     test_risk_gates()
     test_scale_out_and_be()
+    test_engine_tp_ladder()
     print("ALL DRY-RUN ASSERTIONS PASSED.")

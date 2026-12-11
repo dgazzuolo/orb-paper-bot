@@ -50,6 +50,7 @@ class ActivePosition:
     remaining_units: int
     tp_hits: List[bool] = field(default_factory=lambda: [False, False, False])
     moved_to_be: bool = False
+    entry_time: Optional[datetime] = None  # NY time of fill; bars starting earlier are ignored
 
 
 @dataclass
@@ -114,26 +115,58 @@ class ORBStrategyEngine:
         # Verify trade is still open at OANDA (in case stop-loss already filled)
         open_trades = {t["id"]: t for t in self.client.get_open_trades()}
         if pos.trade_id not in open_trades:
-            self._log(sym, f"Trade {pos.trade_id} closed externally (stop-loss hit).")
+            if pos.moved_to_be:
+                self._log(
+                    sym,
+                    f"Trade {pos.trade_id} closed at break-even stop "
+                    f"({pos.remaining_units} remaining units incl. runner).",
+                )
+            else:
+                self._log(sym, f"Trade {pos.trade_id} closed externally (stop-loss hit).")
             s.active_pos = None
             return
 
         pos.remaining_units = abs(int(float(open_trades[pos.trade_id]["currentUnits"])))
-        bar_high = latest_5m["high"]
-        bar_low = latest_5m["low"]
 
-        # 1. Check 30% / 30% / 30% Scale-Out Ladder (leaving 10% runner)
+        # Only use the completed 5m bar if it started at/after entry; an earlier bar's
+        # high/low happened before we were in the trade and must not trigger targets.
+        bar_after_entry = pos.entry_time is None or latest_5m["time_ny"] >= pos.entry_time
+        bar_high = latest_5m["high"] if bar_after_entry else None
+        bar_low = latest_5m["low"] if bar_after_entry else None
+
+        # Live exit-side quote, checked every poll so targets and break-even react
+        # as soon as price trades there instead of waiting for the next 5m close.
+        live_px: Optional[float] = None
+        try:
+            quote = self.client.get_pricing(sym)
+            live_px = quote["bid"] if pos.direction == 1 else quote["ask"]
+        except Exception as exc:
+            self._log(sym, f"Live price check failed: {exc}")
+
+        def reached(target_px: float) -> bool:
+            if pos.direction == 1:
+                return (bar_high is not None and bar_high >= target_px) or (
+                    live_px is not None and live_px >= target_px
+                )
+            return (bar_low is not None and bar_low <= target_px) or (
+                live_px is not None and live_px <= target_px
+            )
+
+        # 1. Scale-out ladder: 30% @ 1R, 30% @ 1.5R, 30% @ 2R (leaves 10% runner).
+        # Runs before the break-even move so TP1 is banked even when both trigger at 1R.
         for idx, level in enumerate(TP_LEVELS):
             if pos.tp_hits[idx]:
                 continue
             r_mult = level["r_multiple"]
-            target_px = (
+            # Round to the instrument's tick so float noise (e.g. 1.0830000000000002)
+            # doesn't stop a quote of exactly 1.08300 from counting as a hit.
+            target_px = round(
                 pos.entry_price + r_mult * pos.r_distance
                 if pos.direction == 1
-                else pos.entry_price - r_mult * pos.r_distance
+                else pos.entry_price - r_mult * pos.r_distance,
+                cfg.price_decimals,
             )
-            hit = (bar_high >= target_px) if pos.direction == 1 else (bar_low <= target_px)
-            if hit:
+            if reached(target_px):
                 units_to_close = math.floor(pos.initial_units * level["close_fraction"])
                 units_to_close = min(units_to_close, pos.remaining_units)
                 if units_to_close > 0:
@@ -143,27 +176,20 @@ class ORBStrategyEngine:
                 self._log(
                     sym,
                     f"TP{idx + 1} (+{r_mult:.2f}R @ {target_px:.{cfg.price_decimals}f}) hit: "
-                    f"closed {units_to_close} units (30%). Remaining: {pos.remaining_units} units.",
+                    f"closed {units_to_close} units ({level['close_fraction']:.0%}). "
+                    f"Remaining: {pos.remaining_units} units.",
                 )
 
-        # 2. Check Variable Break-Even Move (BE_TRIGGER_R)
+        # 2. Break-even move (BE_TRIGGER_R): stop goes to entry, so the remaining
+        #    position / 10% runner closes at break-even or at the EOD flatten.
         if BE_TRIGGER_R is not None and not pos.moved_to_be and pos.remaining_units > 0:
-            be_trigger_px = (
+            be_trigger_px = round(
                 pos.entry_price + BE_TRIGGER_R * pos.r_distance
                 if pos.direction == 1
-                else pos.entry_price - BE_TRIGGER_R * pos.r_distance
+                else pos.entry_price - BE_TRIGGER_R * pos.r_distance,
+                cfg.price_decimals,
             )
-            be_hit = (bar_high >= be_trigger_px) if pos.direction == 1 else (bar_low <= be_trigger_px)
-            if not be_hit:
-                # Check the live quote every poll so the stop moves as soon as 1R trades,
-                # not only after the next 5m candle completes. Use the exit side of the book.
-                try:
-                    quote = self.client.get_pricing(sym)
-                    live_px = quote["bid"] if pos.direction == 1 else quote["ask"]
-                    be_hit = (live_px >= be_trigger_px) if pos.direction == 1 else (live_px <= be_trigger_px)
-                except Exception as exc:
-                    self._log(sym, f"Live price check for break-even failed: {exc}")
-            if be_hit:
+            if reached(be_trigger_px):
                 self.client.update_trade_stop_loss(
                     pos.trade_id, pos.entry_price, price_decimals=cfg.price_decimals
                 )
@@ -319,6 +345,7 @@ class ORBStrategyEngine:
                         r_distance=r_dist,
                         initial_units=units,
                         remaining_units=units,
+                        entry_time=datetime.now(NY_TZ),
                     )
                     self._log(
                         sym,
