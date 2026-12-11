@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ORB QUANT DESK // FULL TELEMETRY COMMAND CENTER</title>
+  <title>Day Trade Dan's Trading Hub</title>
   <style>
     :root {
       --bg: #060a11;
@@ -60,7 +60,8 @@
 
     .topbar {
       display: flex;
-      justify-content: space-between;
+      flex-direction: column;
+      justify-content: center;
       align-items: center;
       background: var(--panel);
       border: 1px solid var(--border);
@@ -74,11 +75,16 @@
     .brand {
       display: flex;
       align-items: center;
+      justify-content: center;
+      text-align: center;
       gap: 11px;
       font-weight: 800;
       letter-spacing: 0.08em;
-      font-size: 13px;
+      font-size: 18px;
+      width: 100%;
     }
+    /* Invisible twin of the pulse dot so the title text sits at true center */
+    .brand::after { content: ""; width: 10px; flex: none; }
     .pulse-dot {
       width: 10px;
       height: 10px;
@@ -91,7 +97,7 @@
       0%, 100% { transform: scale(1); opacity: 1; }
       50% { transform: scale(1.45); opacity: 0.5; }
     }
-    .badges { display: flex; gap: 7px; align-items: center; font-size: 11px; flex-wrap: wrap; }
+    .badges { display: flex; gap: 7px; align-items: center; justify-content: center; font-size: 11px; flex-wrap: wrap; }
     .badge {
       padding: 4px 10px;
       border-radius: 999px;
@@ -337,9 +343,10 @@
       overflow: hidden;
     }
     .seg-asia { position: absolute; left: 0%; width: 12.5%; height: 100%; background: rgba(123, 143, 178, 0.28); }
-    .seg-lon  { position: absolute; left: 12.5%; width: 27%; height: 100%; background: rgba(41, 216, 255, 0.30); }
-    .seg-orb  { position: absolute; left: 39.58%; width: 10.42%; height: 100%; background: rgba(16, 245, 160, 0.65); }
-    .seg-ny   { position: absolute; left: 50%; width: 20.8%; height: 100%; background: rgba(255, 184, 77, 0.30); }
+    /* Bot window: 08:00 range start -> 11:00 last entry; NY PM runs to the 15:55 flatten */
+    .seg-lon  { position: absolute; left: 12.5%; width: 20.83%; height: 100%; background: rgba(41, 216, 255, 0.30); }
+    .seg-orb  { position: absolute; left: 33.33%; width: 12.5%; height: 100%; background: rgba(16, 245, 160, 0.65); }
+    .seg-ny   { position: absolute; left: 45.83%; width: 20.49%; height: 100%; background: rgba(255, 184, 77, 0.30); }
     .session-needle {
       position: absolute;
       top: -1px;
@@ -648,7 +655,7 @@
   <div class="topbar">
     <div class="brand">
       <div class="pulse-dot"></div>
-      <span>ORB QUANT COMMAND CENTER // 70s SPLIT-FLAP CLOCK &amp; NEURAL SHELL HUD</span>
+      <span>Day Trade Dan's Trading Hub</span>
     </div>
     <div class="badges">
       <button class="ctrl-btn" id="focusToggleBtn" title="Focus Mode [F]: Expand Neural Shell & Chart">FOCUS [F]</button>
@@ -736,7 +743,7 @@
             <div class="session-strip-labels">
               <span>ASIA</span>
               <span>LONDON</span>
-              <span style="color:var(--emerald);font-weight:700;">ORB 09:30-12</span>
+              <span style="color:var(--emerald);font-weight:700;">ORB 08:00-11:00</span>
               <span>NY PM</span>
             </div>
             <div class="session-strip" title="24-Hour NY EST Global Liquidity Windows">
@@ -796,7 +803,7 @@
       <canvas id="shellCanvas" height="338"></canvas>
     </div>
 
-    <!-- Column 3: Multi-Pair Live Candlestick Chart + 09:30-09:45 ORB Zone & Quality Badge (#2) -->
+    <!-- Column 3: Multi-Pair Live Candlestick Chart + bot's 08:00-09:30 ORB Zone, trade levels & Quality Badge (#2) -->
     <div class="card">
       <div class="card-header">
         <div class="pair-tabs" id="pairTabs">
@@ -813,6 +820,7 @@
         <span>BID/ASK: <strong id="metaBidAsk">—</strong></span>
         <span>SPREAD: <strong id="metaSpread" style="color:var(--cyan);">—</strong></span>
         <span>15M ORB: <strong id="metaOrb" style="color:var(--amber);">—</strong></span>
+        <span>BOT: <strong id="metaBot" style="color:var(--muted);">—</strong></span>
       </div>
       <canvas id="candleCanvas" height="354"></canvas>
     </div>
@@ -1149,7 +1157,8 @@
 
       const h24 = parseInt(getPart(parts24, "hour"), 10);
       const m24 = parseInt(getPart(parts24, "minute"), 10);
-      const isPremarketAlert = (h24 === 9 && m24 >= 25 && m24 < 30);
+      // 5 minutes before the bot starts building its 08:00 ET range
+      const isPremarketAlert = (h24 === 7 && m24 >= 55);
 
       if (isPremarketAlert && !prevSignals.premarket_alert) {
         playChime("alert");
@@ -1160,7 +1169,7 @@
       const tag = document.getElementById("alertStatusTag");
       if (isPremarketAlert) {
         panel.classList.add("premarket-alert");
-        tag.textContent = "PRE-ORB ALERT (09:25-09:30)";
+        tag.textContent = "PRE-RANGE ALERT (07:55-08:00)";
         tag.style.color = "#ff2a4b";
       } else {
         panel.classList.remove("premarket-alert");
@@ -1392,6 +1401,35 @@
         maxP = Math.max(maxP, mkt.orb_high);
       }
 
+      // Bot trade levels (entry / stop / TP1-3) from bot_state.db pair_state
+      const bot = mkt.bot;
+      const tradeLevels = [];
+      if (bot && bot.entry_price !== null && bot.entry_price !== undefined) {
+        tradeLevels.push({ price: bot.entry_price, label: "ENTRY", color: "#e8eefc", dash: [] });
+        if (bot.stop_price !== null) {
+          tradeLevels.push({
+            price: bot.stop_price,
+            label: bot.moved_to_be ? "STOP (BE)" : "STOP",
+            color: "#ff4d6d",
+            dash: [2, 3],
+          });
+        }
+        (bot.targets || []).forEach((t) => {
+          tradeLevels.push({
+            price: t.price,
+            label: `${t.label} +${t.r_multiple}R${t.hit ? " ✓" : ""}`,
+            color: t.hit ? "#10f5a0" : "#ffb84d",
+            dash: [6, 3],
+          });
+        });
+        if (bot.pos_status === "OPEN") {
+          tradeLevels.forEach((lv) => {
+            minP = Math.min(minP, lv.price);
+            maxP = Math.max(maxP, lv.price);
+          });
+        }
+      }
+
       const padP = (maxP - minP) * 0.14 || (dec === 3 ? 0.05 : 0.0005);
       minP -= padP;
       maxP += padP;
@@ -1442,6 +1480,24 @@
         ctx.fillStyle = "#ff4d6d";
         ctx.fillText(`ORB LOW ${mkt.orb_low.toFixed(dec)}`, padL + 6, yLow + 11);
       }
+
+      // Draw bot trade levels that fall inside the visible price window
+      tradeLevels.forEach((lv) => {
+        if (lv.price < minP || lv.price > maxP) return;
+        const y = yOf(lv.price);
+        ctx.strokeStyle = lv.color;
+        ctx.lineWidth = 1;
+        ctx.setLineDash(lv.dash);
+        ctx.beginPath();
+        ctx.moveTo(padL, y);
+        ctx.lineTo(w - padR, y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = lv.color;
+        ctx.font = "bold 9px monospace";
+        ctx.textAlign = "right";
+        ctx.fillText(`${lv.label} ${lv.price.toFixed(dec)}`, w - padR - 4, y - 3);
+      });
 
       const step = plotW / candles.length;
       const bodyW = Math.max(4, Math.min(16, step * 0.56));
@@ -1571,7 +1627,7 @@
         prevSignals.any_breakout = Boolean(sig.any_breakout);
 
         document.getElementById("dbBadge").textContent =
-          data.db_connected ? "DB: LIVE (RO)" : "DB: WAITING";
+          !data.db_connected ? "DB: WAITING" : (data.bot_live ? "DB: BOT LIVE" : "DB: BOT OFFLINE");
         document.getElementById("latencyBadge").textContent =
           `OANDA: ${data.latency_ms} ms`;
         document.getElementById("phaseBadge").textContent = data.session_phase;
@@ -1629,8 +1685,29 @@
         }
         document.getElementById("metaOrb").textContent =
           (mkt.orb_low !== null && mkt.orb_high !== null)
-            ? `${mkt.orb_low.toFixed(dec)} – ${mkt.orb_high.toFixed(dec)}`
-            : "Awaiting 09:30 ET";
+            ? `${mkt.orb_low.toFixed(dec)} – ${mkt.orb_high.toFixed(dec)} [${mkt.range_source}${mkt.orb_date ? " " + mkt.orb_date.slice(5) : ""}]`
+            : "Awaiting 08:00 ET";
+
+        // Bot's live per-pair state line
+        const botEl = document.getElementById("metaBot");
+        const b = mkt.bot;
+        if (!b) {
+          botEl.textContent = data.bot_live ? "No session yet today" : "BOT OFFLINE";
+          botEl.style.color = data.bot_live ? "var(--muted)" : "var(--amber)";
+        } else {
+          const side = b.bk_dir === 1 ? "LONG" : b.bk_dir === -1 ? "SHORT" : "";
+          let txt = `${b.phase_label}${side ? " " + side : ""}`;
+          if (b.entry_price !== null && b.entry_price !== undefined) {
+            const hits = (b.targets || []).map((t) => (t.hit ? "✓" : "·")).join("");
+            txt += ` | ${b.pos_status} @ ${b.entry_price.toFixed(dec)} SL ${b.stop_price.toFixed(dec)}`
+              + `${b.moved_to_be ? " (BE)" : ""} | TP ${hits}`
+              + (b.pos_status === "OPEN" ? ` | ${b.remaining_units}/${b.initial_units}u` : "");
+          }
+          if (b.exit_reason) txt += ` | ${b.exit_reason}`;
+          if (!mkt.bot_live) txt += " | BOT OFFLINE";
+          botEl.textContent = txt;
+          botEl.style.color = b.pos_status === "OPEN" ? "var(--emerald)" : (mkt.bot_live ? "var(--cyan)" : "var(--amber)");
+        }
 
         // Update ORB Range Quality Pill (#2)
         const qualBadge = document.getElementById("orbQualityBadge");

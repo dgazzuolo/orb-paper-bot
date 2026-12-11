@@ -220,8 +220,84 @@ def test_engine_tp_ladder() -> None:
     print("  TP1/TP2/TP3 closed 3000 units each at 1R/1.5R/2R; 1000-unit runner held until break-even stop.\n")
 
 
+def test_pair_state_persistence_and_restore() -> None:
+    print("=== 4. LIVE PAIR STATE -> bot_state.db -> RESTORE / HUD CHECK ===")
+    import sqlite3
+    from datetime import datetime
+    import bot_state_store as store
+
+    sym = "EUR_USD"
+    cfg = config.SYMBOLS[sym]
+    now = datetime.now(strategy.NY_TZ)
+    today = now.strftime("%Y-%m-%d")
+
+    # Engine mid-trade: range locked, long breakout, TP1 hit, stop at BE
+    fake = _FakeClient("T9", 7000, bid=1.08250, ask=1.08252)
+    engine = strategy.ORBStrategyEngine(client=fake, risk=risk.AccountRiskState(), symbols={sym: cfg})
+    s = engine.sessions[sym]
+    s.session_date, s.state = today, 5
+    s.range_hi, s.range_lo, s.bk_dir, s.bk_close = 1.07950, 1.07750, 1, 1.07980
+    s.pos_status = "OPEN"
+    s.active_pos = strategy.ActivePosition(
+        instrument=sym, trade_id="T9", direction=1, entry_price=1.08000, stop_price=1.08000,
+        r_distance=0.00200, initial_units=10000, remaining_units=7000,
+        tp_hits=[True, False, False], moved_to_be=True, entry_time=now,
+    )
+    s.events.append(f"[{now.strftime('%Y-%m-%d %H:%M:%S')} ET] [{sym}] TP1 hit")
+
+    conn = sqlite3.connect(":memory:")
+    store.init_pair_state_table(conn)
+    store.save_pair_states(conn, [engine.snapshot(sym)])
+    saved = store.load_pair_states(conn)
+    row = saved[sym]
+    assert row["pos_status"] == "OPEN" and row["trade_id"] == "T9"
+    assert [t["hit"] for t in row["targets"]] == [True, False, False]
+    assert abs(row["targets"][2]["price"] - 1.08400) < 1e-9
+    assert row["moved_to_be"] is True and not store.is_stale(row)
+
+    # Restart while trade still open at OANDA -> position re-attached and keeps managing
+    engine2 = strategy.ORBStrategyEngine(client=fake, risk=risk.AccountRiskState(), symbols={sym: cfg})
+    engine2.restore(saved, today)
+    s2 = engine2.sessions[sym]
+    assert s2.active_pos is not None and s2.active_pos.tp_hits == [True, False, False]
+    assert s2.state == 5 and s2.range_hi == 1.07950
+    fake.bid, fake.ask = 1.08300, 1.08302  # +1.5R after restart -> TP2 must still fire
+    post_bar = {"time_ny": now, "high": 1.08250, "low": 1.08200}
+    engine2._manage_active_position(sym, cfg, post_bar)
+    assert fake.closed == [3000], fake.closed
+
+    # Restart after the trade was stopped out while offline -> shown as closed, not re-attached
+    fake.units = 0
+    engine3 = strategy.ORBStrategyEngine(client=fake, risk=risk.AccountRiskState(), symbols={sym: cfg})
+    engine3.restore(saved, today)
+    assert engine3.sessions[sym].active_pos is None
+    assert engine3.sessions[sym].pos_status == "CLOSED"
+
+    # Yesterday's row must not be restored
+    old = dict(row, session_date="2000-01-01")
+    engine4 = strategy.ORBStrategyEngine(client=fake, risk=risk.AccountRiskState(), symbols={sym: cfg})
+    engine4.restore({sym: old}, today)
+    assert engine4.sessions[sym].state == 0 and engine4.sessions[sym].active_pos is None
+
+    # HUD overlays the bot's range/breakout over its own calculation
+    import web_hud
+    market = {
+        "instrument": sym, "decimals": 5, "pricing": {"bid": 1.0825, "ask": 1.0825, "mid": 1.0825, "spread": 0.0},
+        "orb_high": 1.1, "orb_low": 1.0, "orb_date": today, "orb_avg_pips": 20.0, "candles": [],
+        "orb_quality": "PENDING", "proximity_pct": 0.0,
+    }
+    m = web_hud.apply_bot_state(market, row, now)
+    assert m["range_source"] == "BOT" and m["orb_high"] == 1.07950 and m["orb_low"] == 1.07750
+    assert m["breakout_active"] is True and m["bot_live"] is True
+    assert web_hud.describe_pair_status(m) == "LONG OPEN TP1/3 BE"
+    m_off = web_hud.apply_bot_state(market, None, now)
+    assert m_off["range_source"] == "HUD CALC" and m_off["orb_high"] == 1.1
+    print("  Saved -> reloaded -> restored open trade (TP2 still fired after restart); HUD shows bot range.\n")
+
+
 if __name__ == "__main__":
     test_risk_gates()
     test_scale_out_and_be()
     test_engine_tp_ladder()
+    test_pair_state_persistence_and_restore()
     print("ALL DRY-RUN ASSERTIONS PASSED.")

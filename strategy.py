@@ -1,7 +1,7 @@
 import math
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import pytz
 
 from broker_oanda import OandaPracticeClient
@@ -38,6 +38,27 @@ def _in_news_blackout(close_min: int) -> bool:
     return False
 
 
+def compute_opening_range(
+    m15_candles: List[Dict], day_str: str
+) -> Tuple[Optional[float], Optional[float]]:
+    """
+    Opening range exactly as the bot trades it: highest / lowest 15m CLOSE of the
+    candles starting in [RANGE_START_HHMM, RANGE_END_HHMM) ET on `day_str`.
+    Shared with the web HUD so both always draw the same range.
+    """
+    start_min = _hhmm_to_min(RANGE_START_HHMM)
+    end_min = _hhmm_to_min(RANGE_END_HHMM)
+    bars = [
+        c
+        for c in m15_candles
+        if c["time_ny"].strftime("%Y-%m-%d") == day_str
+        and start_min <= (c["time_ny"].hour * 60 + c["time_ny"].minute) < end_min
+    ]
+    if not bars:
+        return None, None
+    return max(c["close"] for c in bars), min(c["close"] for c in bars)
+
+
 @dataclass
 class ActivePosition:
     instrument: str
@@ -63,6 +84,10 @@ class SymbolSessionState:
     bk_dir: int = 0         # +1 = LONG, -1 = SHORT
     bk_close: Optional[float] = None
     active_pos: Optional[ActivePosition] = None
+    # Last position today (kept after it closes so the HUD can still show it)
+    last_pos: Optional[ActivePosition] = None
+    pos_status: str = "FLAT"            # FLAT | OPEN | CLOSED | SKIPPED
+    exit_reason: Optional[str] = None   # why the trade closed / entry was skipped
     events: List[str] = field(default_factory=list)
 
     @property
@@ -104,6 +129,127 @@ class ORBStrategyEngine:
         if s.session_date != today_str:
             self.sessions[sym] = SymbolSessionState(instrument=sym, session_date=today_str, state=1)
 
+    def _close_position(self, sym: str, reason: str) -> None:
+        s = self.sessions[sym]
+        s.last_pos = s.active_pos
+        s.active_pos = None
+        s.pos_status = "CLOSED"
+        s.exit_reason = reason
+
+    def _skip_entry(self, sym: str, reason: str) -> None:
+        s = self.sessions[sym]
+        s.pos_status = "SKIPPED"
+        s.exit_reason = reason
+        self._log(sym, f"Entry skipped: {reason}")
+
+    # ------------------------------------------------------------------
+    # Live state snapshot (written to bot_state.db for the HUD) & restore
+    # ------------------------------------------------------------------
+    def snapshot(self, sym: str) -> Dict[str, Any]:
+        from bot_state_store import PHASE_LABELS
+
+        s = self.sessions[sym]
+        pos = s.active_pos or s.last_pos
+        targets = []
+        if pos is not None:
+            for idx, level in enumerate(TP_LEVELS):
+                r_mult = level["r_multiple"]
+                targets.append(
+                    {
+                        "label": f"TP{idx + 1}",
+                        "r_multiple": r_mult,
+                        "close_fraction": level["close_fraction"],
+                        "price": pos.entry_price + pos.direction * r_mult * pos.r_distance,
+                        "hit": bool(pos.tp_hits[idx]),
+                    }
+                )
+        return {
+            "instrument": sym,
+            "session_date": s.session_date,
+            "phase": s.state,
+            "phase_label": PHASE_LABELS.get(s.state, str(s.state)),
+            "range_hi": s.range_hi,
+            "range_lo": s.range_lo,
+            "range_mid": s.range_mid,
+            "bk_dir": s.bk_dir,
+            "bk_close": s.bk_close,
+            "pos_status": s.pos_status,
+            "exit_reason": s.exit_reason,
+            "trade_id": pos.trade_id if pos else None,
+            "direction": pos.direction if pos else None,
+            "entry_price": pos.entry_price if pos else None,
+            "entry_time": pos.entry_time.isoformat(timespec="seconds") if (pos and pos.entry_time) else None,
+            "stop_price": pos.stop_price if pos else None,
+            "r_distance": pos.r_distance if pos else None,
+            "initial_units": pos.initial_units if pos else None,
+            "remaining_units": (pos.remaining_units if s.active_pos else 0) if pos else None,
+            "moved_to_be": pos.moved_to_be if pos else False,
+            "targets": targets,
+            "last_event": s.events[-1] if s.events else None,
+        }
+
+    def restore(self, saved: Dict[str, Dict[str, Any]], today_str: str) -> None:
+        """
+        Rebuild today's per-pair state after a bot restart so an open trade keeps getting
+        its take-profits / break-even move. Only rows from today are used, and a saved
+        open position is re-attached only if OANDA still has that trade open.
+        """
+        open_trades = None
+        for sym in self.symbols:
+            row = saved.get(sym)
+            if not row or row.get("session_date") != today_str:
+                continue
+            s = SymbolSessionState(
+                instrument=sym,
+                session_date=today_str,
+                state=int(row.get("phase") or 1),
+                range_hi=row.get("range_hi"),
+                range_lo=row.get("range_lo"),
+                bk_dir=int(row.get("bk_dir") or 0),
+                bk_close=row.get("bk_close"),
+                pos_status=row.get("pos_status") or "FLAT",
+                exit_reason=row.get("exit_reason"),
+            )
+            if row.get("last_event"):
+                s.events.append(row["last_event"])
+
+            if row.get("trade_id") and row.get("entry_price") is not None:
+                targets = row.get("targets") or []
+                pos = ActivePosition(
+                    instrument=sym,
+                    trade_id=str(row["trade_id"]),
+                    direction=int(row["direction"]),
+                    entry_price=float(row["entry_price"]),
+                    stop_price=float(row["stop_price"]),
+                    r_distance=float(row["r_distance"]),
+                    initial_units=int(row["initial_units"]),
+                    remaining_units=int(row.get("remaining_units") or 0),
+                    tp_hits=[bool(t.get("hit")) for t in targets] or [False] * len(TP_LEVELS),
+                    moved_to_be=bool(row.get("moved_to_be")),
+                    entry_time=datetime.fromisoformat(row["entry_time"]) if row.get("entry_time") else None,
+                )
+                if row.get("pos_status") == "OPEN":
+                    if open_trades is None:
+                        open_trades = {t["id"] for t in self.client.get_open_trades()}
+                    if pos.trade_id in open_trades:
+                        s.active_pos = pos
+                        self._log_restore(s, f"Restored open trade {pos.trade_id} after restart.")
+                    else:
+                        s.last_pos = pos
+                        s.pos_status = "CLOSED"
+                        s.exit_reason = "CLOSED WHILE BOT WAS OFFLINE"
+                        self._log_restore(s, f"Trade {pos.trade_id} closed while the bot was offline.")
+                else:
+                    s.last_pos = pos
+            self.sessions[sym] = s
+
+    @staticmethod
+    def _log_restore(s: SymbolSessionState, msg: str) -> None:
+        ts = datetime.now(NY_TZ).strftime("%Y-%m-%d %H:%M:%S ET")
+        line = f"[{ts}] [{s.instrument}] {msg}"
+        print(line)
+        s.events.append(line)
+
     def _manage_active_position(
         self, sym: str, cfg: SymbolConfig, latest_5m: Dict[str, float]
     ) -> None:
@@ -121,9 +267,10 @@ class ORBStrategyEngine:
                     f"Trade {pos.trade_id} closed at break-even stop "
                     f"({pos.remaining_units} remaining units incl. runner).",
                 )
+                self._close_position(sym, "BREAK-EVEN STOP")
             else:
                 self._log(sym, f"Trade {pos.trade_id} closed externally (stop-loss hit).")
-            s.active_pos = None
+                self._close_position(sym, "STOP LOSS")
             return
 
         pos.remaining_units = abs(int(float(open_trades[pos.trade_id]["currentUnits"])))
@@ -228,7 +375,7 @@ class ORBStrategyEngine:
             if s.active_pos is not None:
                 self.client.close_all_open_trades()
                 self._log(sym, f"EOD flatten ({EOD_FLATTEN_HHMM} ET): closed remaining runner/position.")
-                s.active_pos = None
+                self._close_position(sym, "EOD FLATTEN")
             return
 
         # Manage any open trade first (30/30/30 scale-outs + variable break-even)
@@ -237,15 +384,9 @@ class ORBStrategyEngine:
 
         # State 1: Build 08:00 - 09:30 ET Opening Range from 15m closes
         if s.state == 1:
-            todays_range_bars = [
-                c
-                for c in m15_candles
-                if c["time_ny"].strftime("%Y-%m-%d") == today_str
-                and self.range_start_min <= (c["time_ny"].hour * 60 + c["time_ny"].minute) < self.range_end_min
-            ]
-            if todays_range_bars:
-                s.range_hi = max(c["close"] for c in todays_range_bars)
-                s.range_lo = min(c["close"] for c in todays_range_bars)
+            hi, lo = compute_opening_range(m15_candles, today_str)
+            if hi is not None and lo is not None:
+                s.range_hi, s.range_lo = hi, lo
 
             if now_min >= self.range_end_min and s.range_hi is not None and s.range_lo is not None:
                 s.state = 2
@@ -293,10 +434,10 @@ class ORBStrategyEngine:
 
                     # Time & news filters
                     if last_5m_close_min > self.last_entry_min:
-                        self._log(sym, "Entry skipped: past last entry time.")
+                        self._skip_entry(sym, "past last entry time.")
                         return
                     if _in_news_blackout(last_5m_close_min):
-                        self._log(sym, "Entry skipped: inside news blackout window.")
+                        self._skip_entry(sym, "inside news blackout window.")
                         return
                     if s.active_pos is not None:
                         self._log(sym, "Entry skipped: position already open.")
@@ -319,6 +460,8 @@ class ORBStrategyEngine:
                     )
                     if not allowed:
                         self._log(sym, f"Order blocked by risk engine: {reason}")
+                        s.pos_status = "SKIPPED"
+                        s.exit_reason = f"RISK BLOCK: {reason}"
                         return
 
                     resp = self.client.place_market_order(
@@ -347,6 +490,8 @@ class ORBStrategyEngine:
                         remaining_units=units,
                         entry_time=datetime.now(NY_TZ),
                     )
+                    s.pos_status = "OPEN"
+                    s.exit_reason = None
                     self._log(
                         sym,
                         f"ORDER FILLED ({side_label}): {units} units @ {fill_price:.{cfg.price_decimals}f} | "

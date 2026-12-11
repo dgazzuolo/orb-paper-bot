@@ -14,6 +14,30 @@ try:
 except Exception:
     OandaPracticeClient = None
 
+from bot_state_store import is_stale, load_pair_states
+from config import (
+    BREAKOUT_CLOSE_HHMM,
+    CONFIRM_CLOSE_HHMM,
+    EOD_FLATTEN_HHMM,
+    LAST_ENTRY_HHMM,
+    RANGE_END_HHMM,
+    RANGE_START_HHMM,
+)
+from strategy import compute_opening_range
+
+
+def _hhmm_to_min(hhmm: str) -> int:
+    h, m = map(int, hhmm.strip().split(":"))
+    return h * 60 + m
+
+
+RANGE_START_MIN = _hhmm_to_min(RANGE_START_HHMM)
+RANGE_END_MIN = _hhmm_to_min(RANGE_END_HHMM)
+BK_CLOSE_MIN = _hhmm_to_min(BREAKOUT_CLOSE_HHMM)
+CF_CLOSE_MIN = _hhmm_to_min(CONFIRM_CLOSE_HHMM)
+LAST_ENTRY_MIN = _hhmm_to_min(LAST_ENTRY_HHMM)
+EOD_MIN = _hhmm_to_min(EOD_FLATTEN_HHMM)
+
 HOST = "127.0.0.1"
 PORT = 8050
 BASE_DIR = Path(__file__).resolve().parent
@@ -88,71 +112,54 @@ def get_pair_market_data(instrument: str) -> dict:
             pass
 
         try:
-            raw = client.get_candles(instrument=instrument, granularity="M5", count=300, only_complete=False)
-            orb_candles = [
-                c for c in raw
-                if c["time_ny"].hour == 9 and c["time_ny"].minute in (30, 35, 40)
-            ]
-            if orb_candles:
-                by_day: dict = {}
-                for c in orb_candles:
-                    d_key = c["time_ny"].date()
-                    by_day.setdefault(d_key, []).append(c)
-
-                sorted_days = sorted(by_day.keys())
-                day_ranges = [
-                    (max(x["high"] for x in by_day[d]) - min(x["low"] for x in by_day[d])) * pip_mult
-                    for d in sorted_days
-                ]
-                avg_pips = round(sum(day_ranges) / len(day_ranges), 1) if day_ranges else None
-                data["orb_avg_pips"] = avg_pips
-
-                latest_orb_date = sorted_days[-1]
-                day_orb = by_day[latest_orb_date]
-                orb_h = max(c["high"] for c in day_orb)
-                orb_l = min(c["low"] for c in day_orb)
-                orb_h_pips = round((orb_h - orb_l) * pip_mult, 1)
-
+            # Opening range computed the SAME way the bot does (08:00-09:30 ET, 15m closes)
+            # via strategy.compute_opening_range. Used as a fallback when the bot isn't
+            # running; build_telemetry_payload overrides it with the bot's own saved state.
+            m15 = client.get_candles(instrument=instrument, granularity="M15", count=500, only_complete=True)
+            days = sorted(
+                {
+                    c["time_ny"].strftime("%Y-%m-%d")
+                    for c in m15
+                    if RANGE_START_MIN <= c["time_ny"].hour * 60 + c["time_ny"].minute < RANGE_END_MIN
+                }
+            )
+            ranges = {}
+            for d in days:
+                hi, lo = compute_opening_range(m15, d)
+                if hi is not None:
+                    ranges[d] = (hi, lo)
+            if ranges:
+                latest_day = days[-1]
+                orb_h, orb_l = ranges[latest_day]
                 data["orb_high"] = orb_h
                 data["orb_low"] = orb_l
-                data["orb_date"] = latest_orb_date.strftime("%Y-%m-%d")
-                data["orb_height_pips"] = orb_h_pips
+                data["orb_date"] = latest_day
+                # Compare against previous days only (today's range may still be building)
+                prev = [(h - l) * pip_mult for d, (h, l) in ranges.items() if d != latest_day]
+                data["orb_avg_pips"] = round(sum(prev) / len(prev), 1) if prev else None
 
-                if avg_pips and avg_pips > 0:
-                    ratio = orb_h_pips / avg_pips
-                    if ratio < 0.72:
-                        data["orb_quality"] = "TIGHT COIL"
-                    elif ratio > 1.32:
-                        data["orb_quality"] = "WIDE / EXPANDED"
-                    else:
-                        data["orb_quality"] = "BALANCED"
+                # Same 09:45 ET 15m breakout-close rule the bot uses
+                bk = [
+                    c for c in m15
+                    if c["time_ny"].strftime("%Y-%m-%d") == latest_day
+                    and c["time_ny"].hour * 60 + c["time_ny"].minute + 15 == BK_CLOSE_MIN
+                ]
+                if bk:
+                    close_px = bk[-1]["close"]
+                    data["calc_bk_dir"] = 1 if close_px > orb_h else (-1 if close_px < orb_l else 0)
 
-                if data["pricing"]:
-                    mid = data["pricing"]["mid"]
-                    d_hi = round((orb_h - mid) * pip_mult, 1)
-                    d_lo = round((mid - orb_l) * pip_mult, 1)
-                    data["dist_high_pips"] = d_hi
-                    data["dist_low_pips"] = d_lo
-                    nearest = min(abs(d_hi), abs(d_lo))
-                    data["proximity_pct"] = round(max(5.0, min(100.0, (1.0 - nearest / 25.0) * 100.0)), 1)
-                    data["breakout_active"] = (mid > orb_h) or (mid < orb_l)
-
-            recent = raw[-36:]
+            raw = client.get_candles(instrument=instrument, granularity="M5", count=36, only_complete=False)
             data["candles"] = [
                 {
                     "time": c["time_ny"].strftime("%H:%M"),
-                    "is_orb": (
-                        data["orb_date"] is not None
-                        and c["time_ny"].strftime("%Y-%m-%d") == data["orb_date"]
-                        and c["time_ny"].hour == 9
-                        and c["time_ny"].minute in (30, 35, 40)
-                    ),
+                    "date": c["time_ny"].strftime("%Y-%m-%d"),
+                    "min": c["time_ny"].hour * 60 + c["time_ny"].minute,
                     "o": c["open"],
                     "h": c["high"],
                     "l": c["low"],
                     "c": c["close"],
                 }
-                for c in recent
+                for c in raw
             ]
         except Exception:
             if cached:
@@ -160,6 +167,91 @@ def get_pair_market_data(instrument: str) -> dict:
 
     _PAIR_CACHE[instrument] = {"ts": now_ts, "data": data}
     return data
+
+
+def read_bot_pair_states() -> dict:
+    if not DB_PATH.exists():
+        return {}
+    try:
+        uri = f"{DB_PATH.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=0.75)
+        try:
+            return load_pair_states(conn)
+        finally:
+            conn.close()
+    except Exception:
+        return {}
+
+
+def apply_bot_state(market: dict, bot_row: dict, now_ny: datetime) -> dict:
+    """
+    Returns a copy of the OANDA market snapshot with the bot's live state layered on:
+    the bot's range, breakout direction, entry/stop/targets. Falls back to the HUD's
+    own (bot-identical) range calculation when the bot has no row for today.
+    """
+    m = dict(market)
+    dec = m["decimals"]
+    pip_mult = 100.0 if dec == 3 else 10000.0
+    today = now_ny.strftime("%Y-%m-%d")
+
+    bot_today = bool(bot_row) and bot_row.get("session_date") == today
+    m["bot_live"] = bool(bot_row) and not is_stale(bot_row, now_ny)
+    m["bot"] = bot_row if bot_today else None
+
+    if bot_today and bot_row.get("range_hi") is not None and bot_row.get("range_lo") is not None:
+        m["orb_high"] = bot_row["range_hi"]
+        m["orb_low"] = bot_row["range_lo"]
+        m["orb_date"] = today
+        m["range_source"] = "BOT"
+        bk_dir = int(bot_row.get("bk_dir") or 0)
+    else:
+        m["range_source"] = "HUD CALC" if m.get("orb_high") is not None else "PENDING"
+        bk_dir = int(m.get("calc_bk_dir") or 0)
+
+    m["bk_dir"] = bk_dir
+    m["breakout_active"] = bk_dir != 0 and m.get("orb_date") == today
+    m["orb_mid"] = (
+        (m["orb_high"] + m["orb_low"]) / 2.0
+        if (m.get("orb_high") is not None and m.get("orb_low") is not None)
+        else None
+    )
+
+    if m["orb_mid"] is not None:
+        m["orb_height_pips"] = round((m["orb_high"] - m["orb_low"]) * pip_mult, 1)
+        avg = m.get("orb_avg_pips")
+        if avg:
+            ratio = m["orb_height_pips"] / avg
+            m["orb_quality"] = "TIGHT COIL" if ratio < 0.72 else ("WIDE / EXPANDED" if ratio > 1.32 else "BALANCED")
+        if m.get("pricing"):
+            mid = m["pricing"]["mid"]
+            m["dist_high_pips"] = round((m["orb_high"] - mid) * pip_mult, 1)
+            m["dist_low_pips"] = round((mid - m["orb_low"]) * pip_mult, 1)
+            nearest = min(abs(m["dist_high_pips"]), abs(m["dist_low_pips"]))
+            m["proximity_pct"] = round(max(5.0, min(100.0, (1.0 - nearest / 25.0) * 100.0)), 1)
+
+    # Highlight the 5m candles inside the bot's 08:00-09:30 range window
+    m["candles"] = [
+        dict(c, is_orb=(c.get("date") == m.get("orb_date") and RANGE_START_MIN <= c.get("min", -1) < RANGE_END_MIN))
+        for c in m.get("candles", [])
+    ]
+    return m
+
+
+def describe_pair_status(m: dict) -> str:
+    bot = m.get("bot")
+    if not bot:
+        return "BOT OFFLINE" if not m.get("bot_live") else "WAITING 08:00"
+    status = bot.get("pos_status") or "FLAT"
+    side = {1: "LONG", -1: "SHORT"}.get(bot.get("direction") or bot.get("bk_dir"), "")
+    if status == "OPEN":
+        hits = sum(1 for t in bot.get("targets", []) if t.get("hit"))
+        be = " BE" if bot.get("moved_to_be") else ""
+        return f"{side} OPEN TP{hits}/3{be}"
+    if status == "CLOSED":
+        return f"{side} CLOSED: {bot.get('exit_reason') or '-'}"
+    if status == "SKIPPED":
+        return "SKIPPED"
+    return bot.get("phase_label") or "FLAT"
 
 
 def read_risk_state() -> dict:
@@ -186,30 +278,30 @@ def read_risk_state() -> dict:
 
 
 def compute_session_countdown(now_ny: datetime) -> dict:
-    target = now_ny
-    label = "NEXT ORB OPEN"
+    # Countdown to the bot's next milestone (times from config.py)
+    def at(mins_of_day: int, day: datetime) -> datetime:
+        return day.replace(hour=mins_of_day // 60, minute=mins_of_day % 60, second=0, microsecond=0)
 
-    open_930 = now_ny.replace(hour=9, minute=30, second=0, microsecond=0)
-    lock_945 = now_ny.replace(hour=9, minute=45, second=0, microsecond=0)
-    close_1200 = now_ny.replace(hour=12, minute=0, second=0, microsecond=0)
+    milestones = [
+        (RANGE_START_MIN, f"{RANGE_START_HHMM} ET RANGE START"),
+        (RANGE_END_MIN, f"{RANGE_END_HHMM} ET RANGE LOCK"),
+        (BK_CLOSE_MIN, f"{BREAKOUT_CLOSE_HHMM} ET BREAKOUT CLOSE"),
+        (CF_CLOSE_MIN, f"{CONFIRM_CLOSE_HHMM} ET CONFIRM CLOSE"),
+        (EOD_MIN, f"{EOD_FLATTEN_HHMM} ET EOD FLATTEN"),
+    ]
 
-    if now_ny.weekday() >= 5:
-        days_ahead = 7 - now_ny.weekday()
-        target = (now_ny + timedelta(days=days_ahead)).replace(hour=9, minute=30, second=0, microsecond=0)
-        label = "MON 09:30 ET OPEN"
-    elif now_ny < open_930:
-        target = open_930
-        label = "09:30 ET RANGE OPEN"
-    elif now_ny < lock_945:
-        target = lock_945
-        label = "09:45 ET ORB LOCK"
-    elif now_ny < close_1200:
-        target = close_1200
-        label = "12:00 ET WINDOW END"
-    else:
-        next_day = now_ny + timedelta(days=3 if now_ny.weekday() == 4 else 1)
-        target = next_day.replace(hour=9, minute=30, second=0, microsecond=0)
-        label = "NEXT 09:30 ET OPEN"
+    target, label = None, ""
+    if now_ny.weekday() < 5:
+        for m_min, m_label in milestones:
+            if now_ny < at(m_min, now_ny):
+                target, label = at(m_min, now_ny), m_label
+                break
+    if target is None:
+        days_ahead = 1
+        while (now_ny + timedelta(days=days_ahead)).weekday() >= 5:
+            days_ahead += 1
+        target = at(RANGE_START_MIN, now_ny + timedelta(days=days_ahead))
+        label = f"NEXT {RANGE_START_HHMM} ET RANGE START"
 
     secs = max(0, int((target - now_ny).total_seconds()))
     hrs, rem = divmod(secs, 3600)
@@ -289,12 +381,15 @@ def build_telemetry_payload(selected_pair: str = "EUR_USD") -> dict:
     if not is_weekday:
         session_phase = "WEEKEND // STANDBY"
         engine_mode = "STANDBY"
-    elif 9 * 60 + 30 <= mins < 9 * 60 + 45:
-        session_phase = "09:30-09:45 ET // ORB LOCKING"
-        engine_mode = "LOCKING"
-    elif 9 * 60 + 45 <= mins <= 12 * 60:
-        session_phase = "NY ORB ACTIVE WINDOW"
+    elif RANGE_START_MIN <= mins < RANGE_END_MIN:
+        session_phase = f"{RANGE_START_HHMM}-{RANGE_END_HHMM} ET // BUILDING RANGE"
+        engine_mode = "RANGING"
+    elif RANGE_END_MIN <= mins < CF_CLOSE_MIN:
+        session_phase = f"RANGE LOCKED // {BREAKOUT_CLOSE_HHMM} BREAKOUT, {CONFIRM_CLOSE_HHMM} CONFIRM"
         engine_mode = "SCANNING"
+    elif CF_CLOSE_MIN <= mins < EOD_MIN:
+        session_phase = f"MANAGING TRADES // FLATTEN {EOD_FLATTEN_HHMM} ET"
+        engine_mode = "MANAGING"
     else:
         session_phase = "OFF-SESSION // WATCHING"
         engine_mode = "STANDBY"
@@ -336,23 +431,38 @@ def build_telemetry_payload(selected_pair: str = "EUR_USD") -> dict:
     elif open_trade_count > 0:
         engine_mode = "IN_TRADE"
 
-    pair_snapshots = {p: get_pair_market_data(p) for p in PAIRS}
+    bot_states = read_bot_pair_states()
+    pair_snapshots = {
+        p: apply_bot_state(get_pair_market_data(p), bot_states.get(p), now_ny) for p in PAIRS
+    }
     active_market = pair_snapshots.get(selected_pair, pair_snapshots["EUR_USD"])
+    bot_live = any(s["bot_live"] for s in pair_snapshots.values())
+    bots_today = [s["bot"] for s in pair_snapshots.values() if s.get("bot")]
+    open_bot_positions = [b for b in bots_today if b.get("pos_status") == "OPEN"]
+
+    def _tp_state(idx: int) -> str:
+        if any(len(b.get("targets", [])) > idx and b["targets"][idx].get("hit") for b in open_bot_positions):
+            return "active"
+        return "armed"
 
     shell_nodes = [
-        {"label": "EUR_USD ORB", "state": "active" if pair_snapshots["EUR_USD"]["orb_high"] else "armed"},
-        {"label": "GBP_USD ORB", "state": "active" if pair_snapshots["GBP_USD"]["orb_high"] else "armed"},
-        {"label": "USD_JPY ORB", "state": "active" if pair_snapshots["USD_JPY"]["orb_high"] else "armed"},
-        {"label": "M15 RANGE", "state": "active" if (9 * 60 + 30 <= mins <= 12 * 60 and is_weekday) else "armed"},
-        {"label": "M5 BREAKOUT", "state": "active" if open_trade_count > 0 else "armed"},
+        {"label": f"{p} ORB", "state": "active" if pair_snapshots[p]["range_source"] == "BOT" else "armed"}
+        for p in PAIRS
+    ] + [
+        {"label": "M15 RANGE", "state": "active" if any(b.get("phase") == 1 for b in bots_today) else "armed"},
+        {
+            "label": "M5 BREAKOUT",
+            "state": "active" if any(b.get("phase") in (3, 5) for b in bots_today) else "armed",
+        },
         {"label": "SPREAD GATE", "state": "active" if oanda_ok else "armed"},
         {"label": "DAILY HALT", "state": "blocked" if daily_halted else "active"},
         {"label": "DRAWDOWN CAP", "state": "blocked" if account_blown else "active"},
-        {"label": "VAR BE +1.0R", "state": "active" if open_trade_count > 0 else "armed"},
-        {"label": "TP1 30% @1R", "state": "armed"},
-        {"label": "TP2 30% @1.5R", "state": "armed"},
-        {"label": "TP3 30% @2R", "state": "armed"},
-        {"label": "RUNNER 10% BE/EOD", "state": "armed"},
+        {"label": "VAR BE +1.0R", "state": "active" if any(b.get("moved_to_be") for b in open_bot_positions) else "armed"},
+        {"label": "TP1 30% @1R", "state": _tp_state(0)},
+        {"label": "TP2 30% @1.5R", "state": _tp_state(1)},
+        {"label": "TP3 30% @2R", "state": _tp_state(2)},
+        {"label": "RUNNER 10% BE/EOD", "state": _tp_state(2)},
+        {"label": "BOT PROCESS", "state": "active" if bot_live else "blocked"},
         {"label": "OANDA V20", "state": "active" if oanda_ok else "armed"},
     ]
 
@@ -370,12 +480,32 @@ def build_telemetry_payload(selected_pair: str = "EUR_USD") -> dict:
             "tone": "cyan",
         },
         {
-            "time": "09:30:00",
+            "time": RANGE_END_HHMM + ":00",
             "tag": "ORB_QUALITY",
-            "text": f"{active_market['instrument']} ORB {active_market['orb_height_pips'] or '-'}p vs {active_market['orb_avg_pips'] or '-'}p avg ({active_market['orb_quality']})",
+            "text": f"{active_market['instrument']} ORB {active_market['orb_height_pips'] or '-'}p vs {active_market['orb_avg_pips'] or '-'}p avg ({active_market['orb_quality']}) [{active_market['range_source']}]",
             "tone": "emerald",
         },
     ]
+    if not bot_live:
+        thought_log.insert(
+            0,
+            {
+                "time": now_ny.strftime("%H:%M:%S"),
+                "tag": "BOT_OFFLINE",
+                "text": "No live update from main.py in the last 2 min - showing HUD-calculated range (same 08:00-09:30 rule).",
+                "tone": "amber",
+            },
+        )
+    for p in PAIRS:
+        b = pair_snapshots[p].get("bot")
+        if b and b.get("last_event"):
+            ev = b["last_event"]
+            # Event lines look like "[YYYY-MM-DD HH:MM:SS ET] [SYM] message"
+            ev_time = ev[12:20] if ev.startswith("[") and len(ev) > 20 else now_ny.strftime("%H:%M:%S")
+            ev_text = ev.split("] ", 2)[-1]
+            thought_log.append(
+                {"time": ev_time, "tag": f"BOT_{p}", "text": ev_text, "tone": "cyan"}
+            )
     if halt_reason and ".exe" not in halt_reason.lower():
         thought_log.insert(
             0,
@@ -415,7 +545,7 @@ def build_telemetry_payload(selected_pair: str = "EUR_USD") -> dict:
                 "spread": spr_str,
                 "orb_range": orb_str,
                 "legs": "30/30/30/10",
-                "status": "IN_TRADE" if open_trade_count > 0 else "SCANNING",
+                "status": describe_pair_status(snap),
             }
         )
         proximity_gauges.append(
@@ -445,6 +575,7 @@ def build_telemetry_payload(selected_pair: str = "EUR_USD") -> dict:
         "session_phase": session_phase,
         "engine_mode": engine_mode,
         "db_connected": db["connected"],
+        "bot_live": bot_live,
         "oanda_connected": oanda_ok,
         "latency_ms": _LAST_LATENCY_MS,
         "selected_pair": active_market["instrument"],
@@ -509,7 +640,7 @@ class HudHandler(BaseHTTPRequestHandler):
 def main() -> None:
     server = ThreadingHTTPServer((HOST, PORT), HudHandler)
     url = f"http://{HOST}:{PORT}"
-    print(f"ORB Quant Command Center HUD live at {url}")
+    print(f"Day Trade Dan's Trading Hub live at {url}")
     print("Press Ctrl+C in this terminal to stop the HUD server.")
     webbrowser.open(url)
     try:

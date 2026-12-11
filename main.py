@@ -2,9 +2,11 @@ import argparse
 import sqlite3
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import List
 import pytz
 
+from bot_state_store import init_pair_state_table, load_pair_states, save_pair_states
 from broker_oanda import OandaPracticeClient
 from config import EOD_FLATTEN_HHMM, RANGE_START_HHMM, SYMBOLS
 from notifier import EmailNotifier
@@ -12,7 +14,8 @@ from risk import AccountRiskState, STARTING_EQUITY_USD
 from strategy import ORBStrategyEngine
 
 NY_TZ = pytz.timezone("America/New_York")
-DB_PATH = "bot_state.db"
+# Absolute path so the bot and web HUD always share the same DB, whatever the working dir.
+DB_PATH = str(Path(__file__).resolve().parent / "bot_state.db")
 
 
 def _hhmm_to_min(hhmm: str) -> int:
@@ -40,7 +43,15 @@ def init_db() -> sqlite3.Connection:
         """
     )
     conn.commit()
+    init_pair_state_table(conn)
     return conn
+
+
+def persist_pair_states(conn: sqlite3.Connection, engine: ORBStrategyEngine) -> None:
+    try:
+        save_pair_states(conn, [engine.snapshot(sym) for sym in SYMBOLS])
+    except Exception as exc:
+        print(f"[PAIR STATE] Failed to save live pair state: {exc}")
 
 
 def load_state(conn: sqlite3.Connection, current_nav: float, today_str: str) -> tuple[AccountRiskState, bool]:
@@ -146,6 +157,9 @@ def run_bot(poll_seconds: int = 15, reset_account: bool = False) -> None:
 
     risk_state, eod_reported = load_state(conn, summary["nav"], today_str)
     engine = ORBStrategyEngine(client=client, risk=risk_state, symbols=SYMBOLS)
+    # Pick today's range / open trade back up if the bot was restarted mid-session
+    engine.restore(load_pair_states(conn), today_str)
+    persist_pair_states(conn, engine)
 
     range_start_min = _hhmm_to_min(RANGE_START_HHMM)
     eod_min = _hhmm_to_min(EOD_FLATTEN_HHMM)
@@ -183,6 +197,10 @@ def run_bot(poll_seconds: int = 15, reset_account: bool = False) -> None:
             ok, status_msg = risk_state.evaluate_equity_limits(live_nav)
             if not ok:
                 client.close_all_open_trades()
+                for sym in SYMBOLS:
+                    if engine.sessions[sym].active_pos is not None:
+                        engine._close_position(sym, "RISK HALT FLATTEN")
+                persist_pair_states(conn, engine)
                 save_state(conn, risk_state, today_str, eod_reported)
                 if not critical_alert_sent:
                     print(f"[HALT] {status_msg}")
@@ -196,7 +214,11 @@ def run_bot(poll_seconds: int = 15, reset_account: bool = False) -> None:
 
             # Process each configured instrument
             for sym in SYMBOLS:
-                engine.step_symbol(sym)
+                try:
+                    engine.step_symbol(sym)
+                except Exception as exc:
+                    print(f"[{sym} ERROR] {exc}")
+            persist_pair_states(conn, engine)
 
             # End-of-day close recording & daily email summary (15:55 ET)
             if now_min >= eod_min and not eod_reported:
