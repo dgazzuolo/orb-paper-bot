@@ -282,6 +282,70 @@ def apply_bot_state(market: dict, bot_row: dict, now_ny: datetime) -> dict:
     return m
 
 
+def build_radar_entry(m: dict, today: str) -> dict:
+    """
+    One dot on the HUD's Pair Radar. `pos` is where price sits relative to the pair's
+    opening range: 0 = range middle, +/-1 = range high/low edge, beyond 1 = breakout
+    territory (measured in half-range units). `state` drives the dot colour.
+    """
+    bot = m.get("bot") or {}
+    px = m.get("pricing")
+    mid = px["mid"] if px else None
+    hi, lo = m.get("orb_high"), m.get("orb_low")
+    range_today = m.get("orb_date") == today
+
+    pos = None
+    if mid is not None and hi is not None and lo is not None and hi > lo:
+        pos = (mid - (hi + lo) / 2.0) / ((hi - lo) / 2.0)
+
+    # Live R of an open bot trade, valued on the exit side of the book
+    live_r = None
+    if bot.get("pos_status") == "OPEN" and px and bot.get("r_distance"):
+        direction = int(bot.get("direction") or 0)
+        exit_px = px["bid"] if direction == 1 else px["ask"]
+        live_r = round((exit_px - bot["entry_price"]) * direction / bot["r_distance"], 2)
+
+    hist = [x for x in m.get("spread_history", []) if x]
+    spread_ratio = round(m["spread_pips"] / (sum(hist) / len(hist)), 2) if (hist and m.get("spread_pips")) else 1.0
+
+    pos_status = bot.get("pos_status") or "FLAT"
+    phase = bot.get("phase")
+    if not m.get("bot_live") and not bot:
+        state = "offline"
+    elif not range_today:
+        state = "idle"
+    elif pos_status == "OPEN":
+        state = "open"
+    elif pos_status == "CLOSED":
+        state = "closed"
+    elif pos_status == "SKIPPED":
+        state = "skipped"
+    else:
+        state = {1: "building", 2: "locked", 3: "breakout", 4: "no_breakout", 5: "breakout", 6: "not_confirmed"}.get(
+            phase, "locked" if hi is not None else "idle"
+        )
+
+    return {
+        "symbol": m["instrument"],
+        "pos": round(pos, 3) if pos is not None else None,
+        "range_today": range_today,
+        "range_source": m.get("range_source"),
+        "range_pips": m.get("orb_height_pips"),
+        "dist_high": m.get("dist_high_pips"),
+        "dist_low": m.get("dist_low_pips"),
+        "state": state,
+        "phase_label": bot.get("phase_label"),
+        "bk_dir": int(bot.get("bk_dir") or m.get("bk_dir") or 0),
+        "direction": bot.get("direction"),
+        "live_r": live_r,
+        "tp_hits": [bool(t.get("hit")) for t in bot.get("targets", [])],
+        "moved_to_be": bool(bot.get("moved_to_be")),
+        "exit_reason": bot.get("exit_reason"),
+        "spread_pips": m.get("spread_pips"),
+        "spread_ratio": spread_ratio,
+    }
+
+
 def describe_pair_status(m: dict) -> str:
     bot = m.get("bot")
     if not bot:
@@ -490,34 +554,8 @@ def build_telemetry_payload(selected_pair: str = PAIRS[0]) -> dict:
     }
     active_market = pair_snapshots[selected_pair]
     bot_live = any(s["bot_live"] for s in pair_snapshots.values())
-    bots_today = [s["bot"] for s in pair_snapshots.values() if s.get("bot")]
-    open_bot_positions = [b for b in bots_today if b.get("pos_status") == "OPEN"]
-
-    def _tp_state(idx: int) -> str:
-        if any(len(b.get("targets", [])) > idx and b["targets"][idx].get("hit") for b in open_bot_positions):
-            return "active"
-        return "armed"
-
-    shell_nodes = [
-        {"label": f"{p} ORB", "state": "active" if pair_snapshots[p]["range_source"] == "BOT" else "armed"}
-        for p in PAIRS
-    ] + [
-        {"label": "M15 RANGE", "state": "active" if any(b.get("phase") == 1 for b in bots_today) else "armed"},
-        {
-            "label": "M5 BREAKOUT",
-            "state": "active" if any(b.get("phase") in (3, 5) for b in bots_today) else "armed",
-        },
-        {"label": "SPREAD GATE", "state": "active" if oanda_ok else "armed"},
-        {"label": "DAILY HALT", "state": "blocked" if daily_halted else "active"},
-        {"label": "DRAWDOWN CAP", "state": "blocked" if account_blown else "active"},
-        {"label": "VAR BE +1.0R", "state": "active" if any(b.get("moved_to_be") for b in open_bot_positions) else "armed"},
-        {"label": "TP1 30% @1R", "state": _tp_state(0)},
-        {"label": "TP2 30% @1.5R", "state": _tp_state(1)},
-        {"label": "TP3 30% @2R", "state": _tp_state(2)},
-        {"label": "RUNNER 10% BE/EOD", "state": _tp_state(2)},
-        {"label": "BOT PROCESS", "state": "active" if bot_live else "blocked"},
-        {"label": "OANDA V20", "state": "active" if oanda_ok else "armed"},
-    ]
+    today_str = now_ny.strftime("%Y-%m-%d")
+    radar = [build_radar_entry(pair_snapshots[p], today_str) for p in PAIRS]
 
     thought_log = [
         {
@@ -651,7 +689,14 @@ def build_telemetry_payload(selected_pair: str = PAIRS[0]) -> dict:
         },
         "proximity_gauges": proximity_gauges,
         "monte_carlo": build_monte_carlo_fan(live_nav, starting_eq, db["history"]),
-        "shell_nodes": shell_nodes,
+        "radar": radar,
+        "radar_center": {
+            "engine_mode": engine_mode,
+            "bot_live": bot_live,
+            "daily_halted": daily_halted,
+            "account_blown": account_blown,
+            "open_trades": open_trade_count,
+        },
         "thought_log": thought_log,
         "action_tape": action_tape,
         "ribbon_items": ribbon_items,

@@ -786,10 +786,10 @@
       </div>
     </div>
 
-    <!-- Column 2: 3D Rotating ORB Neural Shell -->
+    <!-- Column 2: Pair Radar - every pair's price vs its opening range, coloured by bot state -->
     <div class="card">
       <div class="card-header">
-        <span>3D ORB NEURAL SHELL // GATE TOPOLOGY</span>
+        <span>PAIR RADAR // PRICE vs OPENING RANGE</span>
         <span id="engineMode" style="color:var(--emerald);">MODE: SCANNING</span>
       </div>
       <div class="hero-row">
@@ -802,7 +802,7 @@
           RISK: <span id="heroRisk">$0.00</span>
         </div>
       </div>
-      <canvas id="shellCanvas" height="338"></canvas>
+      <canvas id="radarCanvas" height="338" style="cursor:pointer;" title="Click a pair to chart it"></canvas>
     </div>
 
     <!-- Column 3: Multi-Pair Live Candlestick Chart + bot's 08:00-09:30 ORB Zone, trade levels & Quality Badge (#2) -->
@@ -870,7 +870,6 @@
   <script>
     let latestState = null;
     let selectedPair = "EUR_USD";
-    let rotAngle = 0;
     let lastRibbonSignature = "";
 
     // ============================================================
@@ -883,7 +882,7 @@
       focusBtn.textContent = active ? "EXIT FOCUS [F]" : "FOCUS [F]";
       setTimeout(() => {
         drawCandles();
-        drawNeuralShell();
+        drawPairRadar();
       }, 40);
     }
     focusBtn.addEventListener("click", toggleFocusMode);
@@ -1197,140 +1196,241 @@
       if (btn) selectPairFromTape(btn.dataset.pair);
     });
 
-    function buildSpherePoints(total) {
-      const pts = [];
-      const golden = Math.PI * (3 - Math.sqrt(5));
-      for (let i = 0; i < total; i++) {
-        const y = 1 - (i / (total - 1)) * 2;
-        const radius = Math.sqrt(1 - y * y);
-        const theta = golden * i;
-        pts.push({
-          x: Math.cos(theta) * radius,
-          y: y,
-          z: Math.sin(theta) * radius,
-        });
-      }
-      return pts;
+    // ============================================================
+    // PAIR RADAR: every pair's price vs its opening range, coloured by bot state
+    //   centre = range middle, solid ring = range high/low edge,
+    //   outside the ring = breakout territory (outer ring = 2 more half-ranges).
+    //   Each pair sits on its own spoke; ▲/▼ shows above/below the middle.
+    // ============================================================
+    const RADAR_COLORS = {
+      offline: "#55657f",       // bot not running, HUD-calculated range
+      idle: "#55657f",          // no range for today yet (previous day's shown)
+      building: "#7b8fb2",      // 08:00-09:30 range forming
+      locked: "#29d8ff",        // range locked, waiting for 09:45 breakout close
+      breakout: "#ffb84d",      // 09:45 broke out, waiting for 09:50 confirm
+      open: "#10f5a0",          // bot trade open
+      closed: "#b48cff",        // trade closed today
+      skipped: "#ff8c3b",       // confirmed but entry skipped / risk-blocked
+      no_breakout: "#3a4a66",   // 09:45 stayed inside range
+      not_confirmed: "#3a4a66", // 09:50 confirmation failed
+    };
+    const RADAR_STATE_TEXT = {
+      offline: "bot offline", idle: "no range yet", building: "building",
+      locked: "range locked", breakout: "breakout", open: "", closed: "closed",
+      skipped: "skipped", no_breakout: "no breakout", not_confirmed: "not confirmed",
+    };
+    const RADAR_TRAIL_LEN = 120;      // ~2 minutes at one refresh per second
+    const radarTrails = {};           // symbol -> recent pos values
+    let radarHitboxes = [];           // [{x, y, r, symbol}] for click-to-select
+
+    function recordRadarTrails(radar) {
+      (radar || []).forEach((p) => {
+        if (p.pos === null || p.pos === undefined) return;
+        const t = radarTrails[p.symbol] || (radarTrails[p.symbol] = []);
+        t.push(p.pos);
+        if (t.length > RADAR_TRAIL_LEN) t.shift();
+      });
     }
 
-    const lattice = buildSpherePoints(42);
-
-    function drawNeuralShell() {
-      const canvas = document.getElementById("shellCanvas");
+    function drawPairRadar() {
+      const canvas = document.getElementById("radarCanvas");
       const dpr = window.devicePixelRatio || 1;
       const rect = canvas.getBoundingClientRect();
       if (!rect.width) return;
+      const h = 338;
       canvas.width = rect.width * dpr;
-      canvas.height = 338 * dpr;
+      canvas.height = h * dpr;
       const ctx = canvas.getContext("2d");
       ctx.scale(dpr, dpr);
 
       const w = rect.width;
-      const h = 338;
       const cx = w / 2;
-      const cy = h / 2;
-      const R = Math.min(w * 0.35, 126);
-
+      const cy = h / 2 - 2;
+      // leave room above/below for the stacked spoke labels and the legend row
+      const Rmax = Math.max(60, Math.min(w * 0.5 - 80, h * 0.5 - 58));
+      const ring = Rmax * 0.5;           // range edge (pos = ±1)
+      const now = performance.now();
       ctx.clearRect(0, 0, w, h);
 
-      const grad = ctx.createRadialGradient(cx, cy, R * 0.15, cx, cy, R * 1.35);
-      grad.addColorStop(0, "rgba(16, 245, 160, 0.10)");
-      grad.addColorStop(0.6, "rgba(41, 216, 255, 0.04)");
-      grad.addColorStop(1, "rgba(6, 10, 17, 0)");
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, w, h);
+      // pos -> radius: inside range linear to the ring, beyond it compressed so
+      // up to 2 extra half-ranges fit before the outer ring (capped there).
+      const radiusOf = (pos) => {
+        const a = Math.abs(pos);
+        if (a <= 1) return a * ring;
+        return ring + (Math.min(a, 3) - 1) / 2 * (Rmax - ring);
+      };
 
-      const cosY = Math.cos(rotAngle);
-      const sinY = Math.sin(rotAngle);
-      const cosX = Math.cos(0.32);
-      const sinX = Math.sin(0.32);
+      // Breakout zone shading + rings
+      ctx.fillStyle = "rgba(255, 184, 77, 0.045)";
+      ctx.beginPath();
+      ctx.arc(cx, cy, Rmax, 0, Math.PI * 2);
+      ctx.arc(cx, cy, ring, 0, Math.PI * 2, true);
+      ctx.fill();
+      ctx.fillStyle = "rgba(41, 216, 255, 0.05)";
+      ctx.beginPath();
+      ctx.arc(cx, cy, ring, 0, Math.PI * 2);
+      ctx.fill();
 
-      const shellNodes = (latestState && latestState.shell_nodes) ? latestState.shell_nodes : [];
-
-      const projected = lattice.map((p, idx) => {
-        const x1 = p.x * cosY - p.z * sinY;
-        const z1 = p.z * cosY + p.x * sinY;
-        const y2 = p.y * cosX - z1 * sinX;
-        const z2 = z1 * cosX + p.y * sinX;
-
-        const perspective = 2.6 / (2.6 - z2);
-        const sx = cx + x1 * R * perspective;
-        const sy = cy + y2 * R * perspective;
-
-        const rule = idx < shellNodes.length ? shellNodes[idx] : null;
-        return { sx, sy, z: z2, perspective, rule };
+      ctx.lineWidth = 1;
+      [[ring * 0.5, "rgba(123,143,178,0.18)", [2, 4]], [ring, "rgba(41,216,255,0.55)", []],
+       [Rmax, "rgba(255,184,77,0.30)", [4, 4]]].forEach(([r, col, dash]) => {
+        ctx.strokeStyle = col;
+        ctx.setLineDash(dash);
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.stroke();
       });
+      ctx.setLineDash([]);
 
-      for (let i = 0; i < projected.length; i++) {
-        for (let j = i + 1; j < projected.length; j++) {
-          const dx = projected[i].sx - projected[j].sx;
-          const dy = projected[i].sy - projected[j].sy;
-          const dist = Math.hypot(dx, dy);
-          if (dist < R * 0.56) {
-            const avgZ = (projected[i].z + projected[j].z) * 0.5;
-            const alpha = Math.max(0.05, (avgZ + 1.2) * 0.14);
-            ctx.strokeStyle = `rgba(41, 216, 255, ${alpha.toFixed(3)})`;
-            ctx.lineWidth = 1;
-            ctx.beginPath();
-            ctx.moveTo(projected[i].sx, projected[i].sy);
-            ctx.lineTo(projected[j].sx, projected[j].sy);
-            ctx.stroke();
-          }
-        }
-      }
+      const radar = (latestState && latestState.radar) || [];
+      const center = (latestState && latestState.radar_center) || {};
+      const n = Math.max(radar.length, 1);
+      radarHitboxes = [];
 
-      for (let c = 0; c < 3; c++) {
-        const a = rotAngle * 2.2 + (c * Math.PI * 2) / 3;
-        const ox = cx + Math.cos(a) * (R * 1.18);
-        const oy = cy + Math.sin(a) * (R * 0.42);
+      // Ring captions sit halfway between the first two spokes so no pair label covers them
+      const capAng = -Math.PI / 2 + Math.PI / n;
+      ctx.font = "8px monospace";
+      ctx.textAlign = "center";
+      ctx.fillStyle = "rgba(41,216,255,0.75)";
+      ctx.fillText("RANGE EDGE", cx + Math.cos(capAng) * (ring - 9), cy + Math.sin(capAng) * (ring - 9));
+      ctx.fillStyle = "rgba(255,184,77,0.65)";
+      ctx.fillText("+1× RANGE", cx + Math.cos(capAng) * (Rmax - 9), cy + Math.sin(capAng) * (Rmax - 9));
+
+      radar.forEach((p, i) => {
+        const ang = -Math.PI / 2 + (i * Math.PI * 2) / n;
+        const ux = Math.cos(ang), uy = Math.sin(ang);
+        const col = RADAR_COLORS[p.state] || "#7b8fb2";
+        const selected = p.symbol === selectedPair;
+
+        // Spoke
+        ctx.strokeStyle = selected ? "rgba(230,238,252,0.35)" : "rgba(123,143,178,0.14)";
+        ctx.lineWidth = selected ? 1.4 : 1;
         ctx.beginPath();
-        ctx.arc(ox, oy, 3.2, 0, Math.PI * 2);
-        ctx.fillStyle = c === 0 ? "#10f5a0" : "#29d8ff";
-        ctx.fill();
-      }
-
-      projected.sort((a, b) => a.z - b.z);
-
-      projected.forEach((node) => {
-        const front = node.z > 0;
-        const rNode = (node.rule ? 7.2 : 4.0) * node.perspective;
-        let color = "#29d8ff";
-        if (node.rule) {
-          color =
-            node.rule.state === "active" ? "#10f5a0" :
-            node.rule.state === "blocked" ? "#ff4d6d" : "#29d8ff";
-        }
-
-        ctx.beginPath();
-        ctx.arc(node.sx, node.sy, rNode, 0, Math.PI * 2);
-        ctx.fillStyle = front ? "rgba(12, 19, 32, 0.92)" : "rgba(12, 19, 32, 0.45)";
-        ctx.fill();
-        ctx.strokeStyle = front ? color : "rgba(41, 216, 255, 0.25)";
-        ctx.lineWidth = node.rule ? 1.8 : 1;
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(cx + ux * (Rmax + 8), cy + uy * (Rmax + 8));
         ctx.stroke();
 
-        ctx.beginPath();
-        ctx.arc(node.sx, node.sy, rNode * 0.42, 0, Math.PI * 2);
-        ctx.fillStyle = front ? color : "rgba(41, 216, 255, 0.25)";
-        ctx.fill();
-
-        if (node.rule && node.z > 0.18) {
-          ctx.fillStyle = "rgba(9, 15, 26, 0.88)";
-          ctx.strokeStyle = color;
-          ctx.lineWidth = 1;
-          ctx.font = "bold 9px monospace";
-          const tw = ctx.measureText(node.rule.label).width + 10;
+        // Trail: where price has been on this spoke over the last ~2 minutes
+        const trail = radarTrails[p.symbol] || [];
+        trail.forEach((tp, k) => {
+          const tr = radiusOf(tp);
+          ctx.globalAlpha = 0.05 + 0.25 * (k / trail.length);
+          ctx.fillStyle = col;
           ctx.beginPath();
-          ctx.roundRect(node.sx - tw / 2, node.sy - rNode - 17, tw, 14, 4);
+          ctx.arc(cx + ux * tr, cy + uy * tr, 1.6, 0, Math.PI * 2);
+          ctx.fill();
+        });
+        ctx.globalAlpha = 1;
+
+        // Dot: size grows with spread vs its recent average
+        let dx = cx, dy = cy;
+        const size = 4.5 + 3 * Math.max(0.6, Math.min(2.5, p.spread_ratio || 1));
+        if (p.pos !== null && p.pos !== undefined) {
+          const r = radiusOf(p.pos);
+          dx = cx + ux * r;
+          dy = cy + uy * r;
+          if (p.state === "open") {
+            const pulse = 0.5 + 0.5 * Math.sin(now / 280);
+            ctx.strokeStyle = col;
+            ctx.globalAlpha = 0.25 + 0.35 * pulse;
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.arc(dx, dy, size + 4 + 3 * pulse, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.globalAlpha = 1;
+          }
+          ctx.fillStyle = "rgba(12, 19, 32, 0.95)";
+          ctx.strokeStyle = col;
+          ctx.lineWidth = selected ? 2.4 : 1.8;
+          ctx.beginPath();
+          ctx.arc(dx, dy, size, 0, Math.PI * 2);
           ctx.fill();
           ctx.stroke();
-
-          ctx.fillStyle = "#e6eefc";
-          ctx.textAlign = "center";
-          ctx.fillText(node.rule.label, node.sx, node.sy - rNode - 7);
+          // ▲ above range middle, ▼ below
+          ctx.fillStyle = col;
+          ctx.beginPath();
+          const s = size * 0.55;
+          if (p.pos >= 0) {
+            ctx.moveTo(dx, dy - s); ctx.lineTo(dx + s, dy + s * 0.7); ctx.lineTo(dx - s, dy + s * 0.7);
+          } else {
+            ctx.moveTo(dx, dy + s); ctx.lineTo(dx + s, dy - s * 0.7); ctx.lineTo(dx - s, dy - s * 0.7);
+          }
+          ctx.closePath();
+          ctx.fill();
         }
+
+        // Label at the end of the spoke: pair + what matters for its state.
+        // Labels above the centre stack upward and those below stack downward, so
+        // a dot sitting on the outer ring never hides its own label.
+        const lx = cx + ux * (Rmax + 22);
+        const ly = uy < -0.3 ? cy + uy * (Rmax + 14) - 12
+                 : uy > 0.3 ? cy + uy * (Rmax + 14) + 8
+                 : cy + uy * (Rmax + 14);
+        let sub;
+        if (p.state === "open" && p.live_r !== null) {
+          const ticks = (p.tp_hits || []).map((x) => (x ? "✓" : "·")).join("");
+          sub = `${p.live_r >= 0 ? "+" : ""}${p.live_r.toFixed(2)}R ${ticks}${p.moved_to_be ? " BE" : ""}`;
+        } else if (p.state === "breakout") {
+          sub = `breakout ${p.bk_dir === 1 ? "▲ long" : p.bk_dir === -1 ? "▼ short" : ""}`;
+        } else if (p.state === "closed") {
+          sub = `closed ${(p.exit_reason || "").toLowerCase().replace("break-even stop", "BE").replace("eod flatten", "EOD")}`;
+        } else if ((p.state === "locked" || p.state === "building") && p.dist_high !== null && p.dist_low !== null) {
+          const nearest = Math.abs(p.dist_high) < Math.abs(p.dist_low) ? `▲${p.dist_high.toFixed(1)}p` : `▼${p.dist_low.toFixed(1)}p`;
+          sub = `${RADAR_STATE_TEXT[p.state]} · ${nearest}`;
+        } else {
+          sub = RADAR_STATE_TEXT[p.state] || p.state;
+        }
+        ctx.textAlign = ux > 0.3 ? "left" : ux < -0.3 ? "right" : "center";
+        ctx.font = `bold ${selected ? 10.5 : 10}px monospace`;
+        ctx.fillStyle = selected ? "#e6eefc" : col;
+        ctx.fillText(p.symbol.replace("_", "/"), lx, ly);
+        ctx.font = "9px monospace";
+        ctx.fillStyle = p.state === "open" && p.live_r !== null
+          ? (p.live_r >= 0 ? "#10f5a0" : "#ff4d6d")
+          : "#7b8fb2";
+        ctx.fillText(sub, lx, ly + 11);
+
+        radarHitboxes.push({ x: dx, y: dy, r: size + 6, symbol: p.symbol });
+        radarHitboxes.push({ x: lx, y: ly + 3, r: 30, symbol: p.symbol });
       });
+
+      // Top-left corner: bot liveness + halt state (kept out of the centre, where
+      // pairs trading near their range middle sit)
+      const halted = center.account_blown ? "ACCOUNT BLOWN" : center.daily_halted ? "DAILY HALT" : null;
+      ctx.textAlign = "left";
+      ctx.font = "bold 9.5px monospace";
+      ctx.fillStyle = center.bot_live ? "#10f5a0" : "#ffb84d";
+      ctx.fillText(center.bot_live ? "● BOT LIVE" : "● BOT OFFLINE", 6, 12);
+      if (halted) {
+        ctx.fillStyle = "#ff4d6d";
+        ctx.fillText(halted, 6, 25);
+      }
+
+      // Legend
+      const legend = [["open", "in trade"], ["breakout", "breakout"], ["locked", "locked"],
+                      ["closed", "closed"], ["no_breakout", "no setup"]];
+      ctx.font = "8.5px monospace";
+      ctx.textAlign = "left";
+      let lxp = 6;
+      legend.forEach(([key, text]) => {
+        ctx.fillStyle = RADAR_COLORS[key];
+        ctx.beginPath();
+        ctx.arc(lxp + 4, h - 8, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#7b8fb2";
+        ctx.fillText(text, lxp + 10, h - 5);
+        lxp += ctx.measureText(text).width + 20;
+      });
+      ctx.textAlign = "right";
+      ctx.fillText("dot size = spread vs avg", w - 6, h - 5);
     }
+
+    document.getElementById("radarCanvas").addEventListener("click", (e) => {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const x = e.clientX - rect.left, y = e.clientY - rect.top;
+      const hit = radarHitboxes.find((b) => Math.hypot(b.x - x, b.y - y) <= b.r);
+      if (hit) selectPairFromTape(hit.symbol);
+    });
 
     function drawSpreadSparkline() {
       const canvas = document.getElementById("spreadCanvas");
@@ -1414,8 +1514,15 @@
       const bot = mkt.bot;
       const tradeLevels = [];
       if (bot && bot.entry_price !== null && bot.entry_price !== undefined) {
-        tradeLevels.push({ price: bot.entry_price, label: "ENTRY", color: "#e8eefc", dash: [] });
-        if (bot.stop_price !== null) {
+        const stopAtEntry = bot.stop_price !== null && Math.abs(bot.stop_price - bot.entry_price) < Math.pow(10, -dec) / 2;
+        // Once the stop is at break-even it sits on the entry line: draw one combined label
+        tradeLevels.push({
+          price: bot.entry_price,
+          label: stopAtEntry ? "ENTRY = STOP (BE)" : "ENTRY",
+          color: stopAtEntry ? "#ffb84d" : "#e8eefc",
+          dash: [],
+        });
+        if (bot.stop_price !== null && !stopAtEntry) {
           tradeLevels.push({
             price: bot.stop_price,
             label: bot.moved_to_be ? "STOP (BE)" : "STOP",
@@ -1622,6 +1729,7 @@
         const res = await fetch(`/api/state?pair=${encodeURIComponent(selectedPair)}`);
         const data = await res.json();
         latestState = data;
+        recordRadarTrails(data.radar);
         renderPairTabs(data.pairs);
 
         const sig = data.alert_signals || {};
@@ -1783,8 +1891,7 @@
     }
 
     function animate() {
-      rotAngle += 0.008;
-      drawNeuralShell();
+      drawPairRadar();
       requestAnimationFrame(animate);
     }
 
