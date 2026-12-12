@@ -19,7 +19,7 @@ Automated paper-trading engine implementing a **15-minute Opening Range Breakout
 - **Hard Risk Guardrails (`risk.py`):**
   - **Max Risk Per Trade:** `0.3%` of current equity
   - **Daily Risk Cap:** `1.0%` of `08:00 ET` starting balance (max 3 trades/day)
-  - **Daily Loss Limit:** `3.5%` of previous day's closing balance (halts trading for the day)
+  - **Daily Loss Limit:** `3.9%` of previous day's closing balance, checked against live equity (incl. open trades) every poll; on breach all trades are closed and trading halts for the day
   - **Blown Account Kill Switch:** `10.0%` cumulative loss from `$15,000.00` starting equity (`$13,500.00` floor) — halts the bot until reset with `--reset-account`.
 
 ## Local Setup & Verification

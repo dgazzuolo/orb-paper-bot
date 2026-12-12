@@ -67,7 +67,7 @@ STARTING_EQUITY_USD: float = 15000.00
 MAX_RISK_PER_TRADE_PCT: float = 0.003     # 0.3% of current equity ($45.00 at start)
 DAILY_RISK_CAP_PCT: float = 0.010         # 1.0% of 08:00 ET equity ($150.00 at start)
 MAX_TRADES_PER_DAY: int = 3
-DAILY_LOSS_LIMIT_PCT: float = 0.040       # 4.0% of previous day's closing balance
+DAILY_LOSS_LIMIT_PCT: float = 0.039       # 3.9% of previous day's closing balance ($585.00 at start)
 MAX_DRAWDOWN_PCT: float = 0.100           # 10.0% of starting equity ($1,500.00 -> $13,500.00 floor)
 BLOWN_ACCOUNT_FLOOR_USD: float = STARTING_EQUITY_USD * (1.0 - MAX_DRAWDOWN_PCT)
 
@@ -85,7 +85,7 @@ class AccountRiskState:
     halt_reason: str = ""
 
     def record_eod_close(self, closing_balance: float) -> None:
-        """Records the end-of-day closing balance used to compute tomorrow's 4% daily loss limit."""
+        """Records the end-of-day closing balance used to compute tomorrow's daily loss limit."""
         self.prev_day_close_balance = closing_balance
 
     def reset_new_day(self, equity_at_0800: float) -> None:
@@ -99,7 +99,7 @@ class AccountRiskState:
         self.halt_reason = ""
 
     def evaluate_equity_limits(self, latest_equity: float) -> Tuple[bool, str]:
-        """Checks 10% blown-account floor first, then 4% previous-day balance daily loss limit."""
+        """Checks 10% blown-account floor first, then the previous-day-balance daily loss limit."""
         self.current_equity = latest_equity
 
         # 1. Blown Account Check: 10% cumulative loss from starting equity ($13,500.00 floor)
@@ -112,13 +112,15 @@ class AccountRiskState:
             )
             return False, self.halt_reason
 
-        # 2. Daily Loss Limit Check: 4.0% of previous day's closing balance
-        max_daily_loss_usd = self.prev_day_close_balance * DAILY_LOSS_LIMIT_PCT
-        daily_pnl = self.current_equity - self.prev_day_close_balance
+        # 2. Daily Loss Limit Check: DAILY_LOSS_LIMIT_PCT of previous day's closing balance.
+        #    Rounded to cents so float noise (15000 * 0.039 = 585.0000000000001) can't
+        #    let a loss of exactly the limit slip through.
+        max_daily_loss_usd = round(self.prev_day_close_balance * DAILY_LOSS_LIMIT_PCT, 2)
+        daily_pnl = round(self.current_equity - self.prev_day_close_balance, 2)
         if daily_pnl <= -max_daily_loss_usd:
             self.daily_halted = True
             self.halt_reason = (
-                f"DAILY LOSS LIMIT: P&L vs prev close (${daily_pnl:,.2f}) hit -4.0% limit "
+                f"DAILY LOSS LIMIT: P&L vs prev close (${daily_pnl:,.2f}) hit -{DAILY_LOSS_LIMIT_PCT:.1%} limit "
                 f"(-${max_daily_loss_usd:,.2f} on ${self.prev_day_close_balance:,.2f}). Halted for today."
             )
             return False, self.halt_reason

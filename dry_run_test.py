@@ -339,10 +339,44 @@ def test_all_pairs_usd_risk() -> None:
     print()
 
 
+def test_daily_limits() -> None:
+    print("=== 6. DAILY LOSS LIMIT (3.9% OF PREV CLOSE) & DAILY RISK CAP (1% OF 08:00 EQUITY) ===")
+    assert risk.DAILY_LOSS_LIMIT_PCT == 0.039
+    assert risk.DAILY_RISK_CAP_PCT == 0.010
+
+    # Daily loss limit vs previous day's closing balance of $15,000 -> $585.00
+    st = risk.AccountRiskState(prev_day_close_balance=15000.0)
+    ok, _ = st.evaluate_equity_limits(15000.0 - 584.99)
+    assert ok and not st.daily_halted, "-$584.99 must NOT halt"
+    ok, reason = st.evaluate_equity_limits(15000.0 - 585.00)
+    assert not ok and st.daily_halted and "3.9%" in reason, f"-$585.00 must halt: {reason}"
+    print(f"  prev close $15,000: -$584.99 keeps trading, -$585.00 halts -> {reason[:60]}...")
+
+    # Limit follows the previous close, not the starting equity
+    st2 = risk.AccountRiskState(prev_day_close_balance=16000.0)
+    assert st2.evaluate_equity_limits(16000.0 - 623.99)[0] is True
+    ok, reason2 = st2.evaluate_equity_limits(16000.0 - 624.00)
+    assert ok is False and "DAILY LOSS LIMIT" in reason2 and not st2.account_blown
+    print("  prev close $16,000: halts at -$624.00 (3.9%)")
+
+    # Daily risk cap: 1% of 08:00 equity, shared across trades
+    st3 = risk.AccountRiskState()
+    st3.reset_new_day(20000.0)                # 08:00 equity -> cap $200
+    st3.risk_used_today_usd = 150.0           # $50 of headroom left
+    kw = dict(direction=1, entry_price=1.1000, spread_px=0.0, pip_size=0.0001, buffer_pips=3.0)
+    ok, units, _, risk_usd, reason = st3.calculate_position(range_mid=1.0977, **kw)  # ~$60 risk (0.3%)
+    assert not ok and "Daily risk cap" in reason, reason
+    st3.risk_used_today_usd = 140.0           # $60 headroom -> 0.3% trade ($60) fits
+    ok, units, _, risk_usd, reason = st3.calculate_position(range_mid=1.0977, **kw)
+    assert ok and risk_usd <= 60.0 + 1e-9, reason
+    print(f"  08:00 equity $20,000 -> cap $200: blocked with $50 left, allowed ${risk_usd:.2f} with $60 left\n")
+
+
 if __name__ == "__main__":
     test_risk_gates()
     test_scale_out_and_be()
     test_engine_tp_ladder()
     test_pair_state_persistence_and_restore()
     test_all_pairs_usd_risk()
+    test_daily_limits()
     print("ALL DRY-RUN ASSERTIONS PASSED.")

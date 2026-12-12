@@ -193,7 +193,7 @@ def run_bot(poll_seconds: int = 15, reset_account: bool = False) -> None:
                 save_state(conn, risk_state, today_str, eod_reported)
                 print(f"[{today_str}] New trading session initialized at 08:00 ET | Equity: ${live_nav:,.2f}")
 
-            # Check hard 10% blown-account & 4% daily loss limits on every tick
+            # Check hard 10% blown-account & 3.9% daily loss limits on every tick
             ok, status_msg = risk_state.evaluate_equity_limits(live_nav)
             if not ok:
                 client.close_all_open_trades()
