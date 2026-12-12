@@ -9,6 +9,8 @@
 #   status   show what is running
 #   update   stop, git pull, run dry_run_test.py, start again
 #   logs     follow both log files (Ctrl+C to quit)
+#   install-autostart    start bot + HUD automatically at every boot (systemd, needs sudo)
+#   uninstall-autostart  remove the boot service again
 #
 # Attach to a session:  tmux attach -t orb-bot   |   tmux attach -t orb-hud
 # Detach again:         Ctrl+B, then D
@@ -18,6 +20,8 @@ set -euo pipefail
 BOT_SESSION="orb-bot"
 HUD_SESSION="orb-hud"
 HUD_PORT=8050
+SERVICE_NAME="orb-trading-hub"
+OANDA_HOST="api-fxpractice.oanda.com"
 
 # Always run from the folder this script lives in (the repo root)
 cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
@@ -35,6 +39,18 @@ preflight() {
 }
 
 session_running() { tmux has-session -t "$1" 2>/dev/null; }
+
+# At boot the network can come up after us; main.py exits if it can't reach OANDA
+# on startup, so wait (up to ~2 min) until the OANDA host resolves.
+wait_for_network() {
+    local i
+    for i in $(seq 1 60); do
+        getent hosts "$OANDA_HOST" >/dev/null 2>&1 && return 0
+        [ "$i" -eq 1 ] && echo "  waiting for network ($OANDA_HOST)..."
+        sleep 2
+    done
+    echo "  WARNING: $OANDA_HOST still not reachable - starting anyway"
+}
 
 # PIDs of python processes running <script> from this folder, however they were
 # started (by this script, or by hand as ".venv/bin/python main.py").
@@ -84,6 +100,7 @@ stop_one() {
 do_start() {
     preflight
     echo "Starting from $APP_DIR"
+    wait_for_network
     start_one "$BOT_SESSION" main.py bot.log
     if ! session_running "$HUD_SESSION" && command -v ss >/dev/null 2>&1 \
         && ss -ltn "sport = :$HUD_PORT" | grep -q LISTEN; then
@@ -127,6 +144,47 @@ do_update() {
     do_start
 }
 
+do_install_autostart() {
+    preflight
+    command -v systemctl >/dev/null 2>&1 || die "systemd (systemctl) not found on this system."
+    [ "$(id -u)" -ne 0 ] || die "Run this as your normal user (it uses sudo itself), not with sudo."
+    local unit="/etc/systemd/system/$SERVICE_NAME.service"
+    echo "Installing boot service $unit (runs as user '$(id -un)' from $APP_DIR)"
+    sudo tee "$unit" >/dev/null <<UNIT
+[Unit]
+Description=Day Trade Dan's Trading Hub (ORB bot + HUD in tmux)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=$(id -un)
+WorkingDirectory=$APP_DIR
+ExecStart=$APP_DIR/launch_app.sh start
+ExecStop=$APP_DIR/launch_app.sh stop
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    sudo systemctl daemon-reload
+    sudo systemctl enable "$SERVICE_NAME.service"
+    echo
+    echo "Done. The bot and HUD will start by themselves at every boot (no login needed)."
+    echo "Start it now without rebooting:  sudo systemctl start $SERVICE_NAME"
+    echo "Check it:                        systemctl status $SERVICE_NAME   |   ./launch_app.sh status"
+}
+
+do_uninstall_autostart() {
+    command -v systemctl >/dev/null 2>&1 || die "systemd (systemctl) not found on this system."
+    local unit="/etc/systemd/system/$SERVICE_NAME.service"
+    sudo systemctl disable "$SERVICE_NAME.service" 2>/dev/null || true
+    sudo rm -f "$unit"
+    sudo systemctl daemon-reload
+    echo "Boot service removed. Running sessions were left as they are (./launch_app.sh stop to stop them)."
+}
+
 case "${1:-start}" in
     start)   do_start ;;
     stop)    do_stop ;;
@@ -134,5 +192,7 @@ case "${1:-start}" in
     status)  do_status ;;
     update)  do_update ;;
     logs)    mkdir -p "$LOG_DIR"; touch "$LOG_DIR/bot.log" "$LOG_DIR/hud.log"; tail -f "$LOG_DIR/bot.log" "$LOG_DIR/hud.log" ;;
-    *)       echo "Usage: $0 [start|stop|restart|status|update|logs]"; exit 1 ;;
+    install-autostart)   do_install_autostart ;;
+    uninstall-autostart) do_uninstall_autostart ;;
+    *)       echo "Usage: $0 [start|stop|restart|status|update|logs|install-autostart|uninstall-autostart]"; exit 1 ;;
 esac
