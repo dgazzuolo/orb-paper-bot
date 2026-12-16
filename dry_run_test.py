@@ -372,6 +372,79 @@ def test_daily_limits() -> None:
     print(f"  08:00 equity $20,000 -> cap $200: blocked with $50 left, allowed ${risk_usd:.2f} with $60 left\n")
 
 
+def test_london_filter() -> None:
+    print("=== 7. LONDON-DIRECTION FILTER ===")
+    from datetime import datetime
+
+    assert strategy.london_agrees(1, 1.0850, 1.0800) is True      # long above London open
+    assert strategy.london_agrees(1, 1.0790, 1.0800) is False     # long below London open
+    assert strategy.london_agrees(-1, 1.0790, 1.0800) is True     # short below London open
+    assert strategy.london_agrees(-1, 1.0850, 1.0800) is False    # short above London open
+    assert strategy.london_agrees(1, 1.0850, None) is False       # no data -> no trade
+
+    class _CandleClient:
+        calls = 0
+
+        def get_candles(self, sym, granularity="M15", count=40, only_complete=True):
+            _CandleClient.calls += 1
+            day = datetime(2026, 12, 16)
+            mk = lambda h, m, o: {"time_ny": strategy.NY_TZ.localize(day.replace(hour=h, minute=m)), "open": o}
+            # 03:00 bar missing: the first bar at/after 03:00 (03:15) is used
+            return [mk(2, 45, 1.0700), mk(3, 15, 1.0750), mk(3, 30, 1.0760)]
+
+    sym = "EUR_USD"
+    engine = strategy.ORBStrategyEngine(client=_CandleClient(), risk=risk.AccountRiskState(),
+                                        symbols={sym: config.SYMBOLS[sym]})
+    assert engine._london_open(sym, "2026-12-16") == 1.0750
+    assert engine._london_open(sym, "2026-12-16") == 1.0750 and _CandleClient.calls == 1, "cached per day"
+    print("  long needs close > London open, short needs close < it; open cached, fallback bar used\n")
+
+
+def test_ranked_entries() -> None:
+    print("=== 8. RANKED ENTRIES + ONE TRADE PER CURRENCY/DIRECTION ===")
+    from datetime import datetime
+
+    syms = ["EUR_USD", "GBP_USD", "USD_JPY", "EUR_JPY", "AUD_USD"]
+    engine = strategy.ORBStrategyEngine(client=None, risk=risk.AccountRiskState(),
+                                        symbols={s: config.SYMBOLS[s] for s in syms})
+    entered = []
+    engine._enter = lambda sym: entered.append(sym) or True
+    day = datetime(2026, 12, 16)
+    at = lambda h, m, sec=0: strategy.NY_TZ.localize(day.replace(hour=h, minute=m, second=sec))
+
+    setups = {  # symbol: (direction, strength)
+        "EUR_USD": (1, 0.20),   # long EUR / short USD
+        "GBP_USD": (1, 0.50),   # long GBP / short USD  <- strongest short-USD trade
+        "USD_JPY": (-1, 0.30),  # short USD / long JPY  -> clashes on short USD
+        "EUR_JPY": (-1, 0.10),  # short EUR / long JPY  -> no clash with GBP_USD
+    }
+    for sym, (d, strength) in setups.items():
+        s = engine.sessions[sym]
+        s.state, s.bk_dir = 5, d
+        engine.pending[sym] = strength
+    engine.sessions["AUD_USD"].state = 3  # still awaiting its 09:50 confirmation
+
+    engine.execute_pending(now_ny=at(9, 50, 20))
+    assert entered == [], "must wait while a pair is undecided"
+    engine.sessions["AUD_USD"].state = 6  # it failed to confirm
+    engine.execute_pending(now_ny=at(9, 50, 35))
+    assert entered == ["GBP_USD", "EUR_JPY"], entered
+    assert engine.sessions["USD_JPY"].pos_status == "SKIPPED"
+    assert "short USD" in engine.sessions["EUR_USD"].exit_reason
+    assert engine.pending == {}
+
+    # The wait is capped: an undecided pair can't hold entries past RANKING_WAIT_SECONDS
+    entered.clear()
+    engine.sessions["AUD_USD"].state = 3
+    engine.pending = {"EUR_USD": 0.2}
+    engine.sessions["EUR_USD"].pos_status = "FLAT"
+    engine.execute_pending(now_ny=at(9, 51, 0))
+    assert entered == []
+    engine.execute_pending(now_ny=at(9, 51, 31))  # 09:50 + 90s has passed
+    assert entered == ["EUR_USD"], entered  # no open positions recorded, so no clash
+    print("  GBP_USD (0.50) entered first; EUR_USD and USD_JPY skipped (short USD); EUR_JPY entered\n")
+
+
 if __name__ == "__main__":
     test_risk_gates()
     test_scale_out_and_be()
@@ -379,4 +452,6 @@ if __name__ == "__main__":
     test_pair_state_persistence_and_restore()
     test_all_pairs_usd_risk()
     test_daily_limits()
+    test_london_filter()
+    test_ranked_entries()
     print("ALL DRY-RUN ASSERTIONS PASSED.")

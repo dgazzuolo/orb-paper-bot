@@ -39,6 +39,22 @@ LAST_ENTRY_HHMM = "11:00"
 EOD_FLATTEN_HHMM = "15:55"
 DIRECTION = "BOTH"  # "BOTH", "LONG_ONLY", or "SHORT_ONLY"
 
+# London-direction filter: take a 09:45 breakout only if it agrees with the move since
+# the London open (the first 15m bar at/after LONDON_OPEN_HHMM ET today): longs only
+# when the breakout close is above that bar's open, shorts only when below.
+LONDON_FILTER_ENABLED = True
+LONDON_OPEN_HHMM = "03:00"
+
+# Ranked entries: pairs that confirm at 09:50 are ranked by breakout strength (how far
+# the confirmation close is beyond the range edge, as a fraction of the range height)
+# and entered strongest first, instead of in SYMBOLS order.
+# A pair is skipped if it would put more than this many trades on the same currency in
+# the same direction (1 = e.g. only one trade that is short USD).
+MAX_TRADES_PER_CURRENCY_DIRECTION = 1
+# Wait up to this long after the 09:50 confirmation close for every pair to report
+# before ranking (normally ranking happens within one poll, once no pair is undecided).
+RANKING_WAIT_SECONDS = 90
+
 # Partial Take-Profit Ladder: 30% @ +1R, 30% @ +1.5R, 30% @ +2R.
 # The 10% runner has no target: it closes when the break-even stop is hit or at EOD flatten.
 TP_LEVELS = [
