@@ -218,6 +218,12 @@ def run_bot(poll_seconds: int = 15, reset_account: bool = False) -> None:
                     engine.step_symbol(sym)
                 except Exception as exc:
                     print(f"[{sym} ERROR] {exc}")
+            # Enter today's confirmed setups once every pair has reported (ranked,
+            # strongest breakout first, with the per-currency exposure cap)
+            try:
+                engine.execute_pending()
+            except Exception as exc:
+                print(f"[ENTRY ERROR] {exc}")
             persist_pair_states(conn, engine)
 
             # End-of-day close recording & daily email summary (15:55 ET)

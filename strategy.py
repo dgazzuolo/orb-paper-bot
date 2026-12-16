@@ -13,10 +13,14 @@ from config import (
     DIRECTION,
     EOD_FLATTEN_HHMM,
     LAST_ENTRY_HHMM,
+    LONDON_FILTER_ENABLED,
+    LONDON_OPEN_HHMM,
+    MAX_TRADES_PER_CURRENCY_DIRECTION,
     NEWS_BLACKOUT_TIMES,
     NEWS_BLACKOUT_WINDOW_MINS,
     RANGE_END_HHMM,
     RANGE_START_HHMM,
+    RANKING_WAIT_SECONDS,
     SymbolConfig,
     TP_LEVELS,
 )
@@ -59,6 +63,19 @@ def compute_opening_range(
     return max(c["close"] for c in bars), min(c["close"] for c in bars)
 
 
+def currency_legs(instrument: str, direction: int) -> List[Tuple[str, int]]:
+    """Currency exposure of a trade: LONG EUR_USD -> [("EUR", +1), ("USD", -1)]."""
+    base, quote = instrument.split("_")
+    return [(base, direction), (quote, -direction)]
+
+
+def london_agrees(direction: int, breakout_close: float, london_open: Optional[float]) -> bool:
+    """True if the breakout points the same way as the move since the London open."""
+    if london_open is None:
+        return False
+    return (breakout_close - london_open) * direction > 0
+
+
 @dataclass
 class ActivePosition:
     instrument: str
@@ -83,6 +100,7 @@ class SymbolSessionState:
     range_lo: Optional[float] = None
     bk_dir: int = 0         # +1 = LONG, -1 = SHORT
     bk_close: Optional[float] = None
+    london_open: Optional[float] = None
     active_pos: Optional[ActivePosition] = None
     # Last position today (kept after it closes so the HUD can still show it)
     last_pos: Optional[ActivePosition] = None
@@ -117,6 +135,9 @@ class ORBStrategyEngine:
         self.cf_close_min = _hhmm_to_min(CONFIRM_CLOSE_HHMM)
         self.last_entry_min = _hhmm_to_min(LAST_ENTRY_HHMM)
         self.eod_min = _hhmm_to_min(EOD_FLATTEN_HHMM)
+        self.london_open_min = _hhmm_to_min(LONDON_OPEN_HHMM)
+        # Confirmed setups waiting to be ranked: symbol -> breakout strength
+        self.pending: Dict[str, float] = {}
 
     def _log(self, sym: str, msg: str) -> None:
         ts = datetime.now(NY_TZ).strftime("%Y-%m-%d %H:%M:%S ET")
@@ -348,6 +369,131 @@ class ORBStrategyEngine:
                     f"{pos.entry_price:.{cfg.price_decimals}f}.",
                 )
 
+    def _london_open(self, sym: str, today_str: str) -> Optional[float]:
+        """Open of today's first 15m bar at/after LONDON_OPEN_HHMM ET (cached per day)."""
+        s = self.sessions[sym]
+        if s.london_open is None:
+            # 40 x 15m = 10 hours back from ~09:45, enough to reach 03:00 ET.
+            for c in self.client.get_candles(sym, granularity="M15", count=40, only_complete=True):
+                bar_min = c["time_ny"].hour * 60 + c["time_ny"].minute
+                if c["time_ny"].strftime("%Y-%m-%d") == today_str and bar_min >= self.london_open_min:
+                    s.london_open = c["open"]
+                    break
+        return s.london_open
+
+    def execute_pending(self, now_ny: Optional[datetime] = None) -> None:
+        """
+        Enter the queued setups, strongest breakout first, skipping any pair that would
+        stack more than MAX_TRADES_PER_CURRENCY_DIRECTION trades on one currency in one
+        direction. Waits until no pair is still awaiting confirmation, or until
+        RANKING_WAIT_SECONDS after the confirmation close, so all pairs are compared.
+        """
+        if not self.pending:
+            return
+        now_ny = now_ny or datetime.now(NY_TZ)
+        now_sec = now_ny.hour * 3600 + now_ny.minute * 60 + now_ny.second
+        undecided = any(s.state == 3 for s in self.sessions.values())
+        if undecided and now_sec < self.cf_close_min * 60 + RANKING_WAIT_SECONDS:
+            return
+
+        ranked = sorted(self.pending.items(), key=lambda kv: kv[1], reverse=True)
+        self.pending = {}
+        if len(ranked) > 1:
+            order = ", ".join(f"{sym} {strength:.2f}" for sym, strength in ranked)
+            print(f"[RANKING] Confirmed setups, strongest first: {order}")
+
+        exposure: Dict[Tuple[str, int], int] = {}
+        for other in self.sessions.values():
+            if other.active_pos is not None:
+                for leg in currency_legs(other.instrument, other.active_pos.direction):
+                    exposure[leg] = exposure.get(leg, 0) + 1
+
+        for sym, _strength in ranked:
+            s = self.sessions[sym]
+            legs = currency_legs(sym, s.bk_dir)
+            clash = [
+                f"{'long' if d == 1 else 'short'} {ccy}"
+                for ccy, d in legs
+                if exposure.get((ccy, d), 0) >= MAX_TRADES_PER_CURRENCY_DIRECTION
+            ]
+            if clash:
+                self._skip_entry(sym, f"currency exposure, already {' and '.join(clash)}.")
+                s.exit_reason = f"EXPOSURE CAP: already {' and '.join(clash)}"
+                continue
+            try:
+                filled = self._enter(sym)
+            except Exception as exc:
+                self._log(sym, f"Entry failed: {exc}")
+                s.pos_status = "SKIPPED"
+                s.exit_reason = f"ENTRY ERROR: {exc}"
+                continue
+            if filled:
+                for leg in legs:
+                    exposure[leg] = exposure.get(leg, 0) + 1
+
+    def _enter(self, sym: str) -> bool:
+        """Size and place the market order for a confirmed setup. Returns True if filled."""
+        cfg = self.symbols[sym]
+        s = self.sessions[sym]
+        side_label = "LONG" if s.bk_dir == 1 else "SHORT"
+
+        # Live pricing, spread, and USD conversion for exact position sizing
+        px = self.client.get_pricing(sym)
+        exec_price = px["ask"] if s.bk_dir == 1 else px["bid"]
+        usd_rate = self.client.get_usd_conversion_rate(sym)
+
+        allowed, units, stop_px, risk_usd, reason = self.risk.calculate_position(
+            direction=s.bk_dir,
+            entry_price=exec_price,
+            range_mid=s.range_mid,
+            spread_px=px["spread"],
+            pip_size=cfg.pip_size,
+            buffer_pips=cfg.buffer_pips,
+            usd_per_price_unit=usd_rate,
+            min_units=cfg.min_units,
+        )
+        if not allowed:
+            self._log(sym, f"Order blocked by risk engine: {reason}")
+            s.pos_status = "SKIPPED"
+            s.exit_reason = f"RISK BLOCK: {reason}"
+            return False
+
+        resp = self.client.place_market_order(
+            instrument=sym,
+            direction=s.bk_dir,
+            units=units,
+            stop_loss_price=stop_px,
+            price_decimals=cfg.price_decimals,
+        )
+        fill_tx = resp.get("orderFillTransaction", {})
+        trade_opened = fill_tx.get("tradeOpened", {})
+        trade_id = trade_opened.get("tradeID", "")
+        fill_price = float(fill_tx.get("price", exec_price))
+        r_dist = abs(fill_price - stop_px)
+
+        self.risk.trades_today += 1
+        self.risk.risk_used_today_usd += risk_usd
+        s.active_pos = ActivePosition(
+            instrument=sym,
+            trade_id=trade_id,
+            direction=s.bk_dir,
+            entry_price=fill_price,
+            stop_price=stop_px,
+            r_distance=r_dist,
+            initial_units=units,
+            remaining_units=units,
+            entry_time=datetime.now(NY_TZ),
+        )
+        s.pos_status = "OPEN"
+        s.exit_reason = None
+        self._log(
+            sym,
+            f"ORDER FILLED ({side_label}): {units} units @ {fill_price:.{cfg.price_decimals}f} | "
+            f"Stop: {stop_px:.{cfg.price_decimals}f} | 1R: {r_dist:.{cfg.price_decimals}f} | "
+            f"Risk: ${risk_usd:,.2f} | Trade ID: {trade_id}",
+        )
+        return True
+
     def step_symbol(self, sym: str) -> None:
         cfg = self.symbols[sym]
         now_ny = datetime.now(NY_TZ)
@@ -407,19 +553,35 @@ class ORBStrategyEngine:
             if bk_bars:
                 bk_bar = bk_bars[-1]
                 c_px = bk_bar["close"]
+                d = cfg.price_decimals
                 if c_px > s.range_hi and DIRECTION in ("BOTH", "LONG_ONLY"):
-                    s.bk_dir = 1
-                    s.bk_close = c_px
-                    s.state = 3
-                    self._log(sym, f"BREAKOUT LONG on 09:45 15m close ({c_px:.{cfg.price_decimals}f} > {s.range_hi:.{cfg.price_decimals}f})")
+                    bk_dir, label = 1, f"LONG on 09:45 15m close ({c_px:.{d}f} > {s.range_hi:.{d}f})"
                 elif c_px < s.range_lo and DIRECTION in ("BOTH", "SHORT_ONLY"):
-                    s.bk_dir = -1
+                    bk_dir, label = -1, f"SHORT on 09:45 15m close ({c_px:.{d}f} < {s.range_lo:.{d}f})"
+                else:
+                    bk_dir, label = 0, ""
+
+                if bk_dir == 0:
+                    s.state = 4
+                    self._log(sym, f"No breakout: 09:45 15m close ({c_px:.{d}f}) stayed inside range.")
+                elif LONDON_FILTER_ENABLED and not london_agrees(
+                    bk_dir, c_px, self._london_open(sym, today_str)
+                ):
+                    s.state = 4
+                    lo = s.london_open
+                    why = (
+                        "London open unavailable"
+                        if lo is None
+                        else f"against London direction (London open {lo:.{d}f})"
+                    )
+                    self._log(sym, f"BREAKOUT {label} rejected: {why}.")
+                    s.pos_status = "SKIPPED"
+                    s.exit_reason = f"LONDON FILTER: {why}"
+                else:
+                    s.bk_dir = bk_dir
                     s.bk_close = c_px
                     s.state = 3
-                    self._log(sym, f"BREAKOUT SHORT on 09:45 15m close ({c_px:.{cfg.price_decimals}f} < {s.range_lo:.{cfg.price_decimals}f})")
-                else:
-                    s.state = 4
-                    self._log(sym, f"No breakout: 09:45 15m close ({c_px:.{cfg.price_decimals}f}) stayed inside range.")
+                    self._log(sym, f"BREAKOUT {label}")
 
         # State 3: Check 09:50 ET 5m Confirmation Close & Execute Entry
         if s.state == 3 and s.range_hi is not None and s.range_lo is not None and s.range_mid is not None:
@@ -443,61 +605,18 @@ class ORBStrategyEngine:
                         self._log(sym, "Entry skipped: position already open.")
                         return
 
-                    # Live pricing, spread, and USD conversion for exact position sizing
-                    px = self.client.get_pricing(sym)
-                    exec_price = px["ask"] if s.bk_dir == 1 else px["bid"]
-                    usd_rate = self.client.get_usd_conversion_rate(sym)
-
-                    allowed, units, stop_px, risk_usd, reason = self.risk.calculate_position(
-                        direction=s.bk_dir,
-                        entry_price=exec_price,
-                        range_mid=s.range_mid,
-                        spread_px=px["spread"],
-                        pip_size=cfg.pip_size,
-                        buffer_pips=cfg.buffer_pips,
-                        usd_per_price_unit=usd_rate,
-                        min_units=cfg.min_units,
-                    )
-                    if not allowed:
-                        self._log(sym, f"Order blocked by risk engine: {reason}")
-                        s.pos_status = "SKIPPED"
-                        s.exit_reason = f"RISK BLOCK: {reason}"
-                        return
-
-                    resp = self.client.place_market_order(
-                        instrument=sym,
-                        direction=s.bk_dir,
-                        units=units,
-                        stop_loss_price=stop_px,
-                        price_decimals=cfg.price_decimals,
-                    )
-                    fill_tx = resp.get("orderFillTransaction", {})
-                    trade_opened = fill_tx.get("tradeOpened", {})
-                    trade_id = trade_opened.get("tradeID", "")
-                    fill_price = float(fill_tx.get("price", exec_price))
-                    r_dist = abs(fill_price - stop_px)
-
-                    self.risk.trades_today += 1
-                    self.risk.risk_used_today_usd += risk_usd
-                    s.active_pos = ActivePosition(
-                        instrument=sym,
-                        trade_id=trade_id,
-                        direction=s.bk_dir,
-                        entry_price=fill_price,
-                        stop_price=stop_px,
-                        r_distance=r_dist,
-                        initial_units=units,
-                        remaining_units=units,
-                        entry_time=datetime.now(NY_TZ),
-                    )
-                    s.pos_status = "OPEN"
-                    s.exit_reason = None
-                    self._log(
-                        sym,
-                        f"ORDER FILLED ({side_label}): {units} units @ {fill_price:.{cfg.price_decimals}f} | "
-                        f"Stop: {stop_px:.{cfg.price_decimals}f} | 1R: {r_dist:.{cfg.price_decimals}f} | "
-                        f"Risk: ${risk_usd:,.2f} | Trade ID: {trade_id}",
-                    )
+                    # Don't enter yet: queue the setup so execute_pending() can rank every
+                    # pair that confirmed this bar and enter the strongest ones first.
+                    height = s.range_hi - s.range_lo
+                    edge_dist = (c_px - s.range_hi) if s.bk_dir == 1 else (s.range_lo - c_px)
+                    strength = edge_dist / height if height > 0 else 0.0
+                    self.pending[sym] = strength
+                    self._log(sym, f"Queued for ranking: breakout strength {strength:.2f}x range height.")
+                elif last_5m_close_min == max_cf_min:
+                    # The last allowed confirmation bar closed back inside: decide now, so
+                    # ranking doesn't wait on this pair until the next bar.
+                    s.state = 6
+                    self._log(sym, "Breakout NOT confirmed: 5m candle closed back inside range.")
             elif last_5m_close_min > max_cf_min:
                 s.state = 6
                 self._log(sym, "Breakout NOT confirmed: 5m candle closed back inside range.")
