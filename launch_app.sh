@@ -12,15 +12,15 @@
 #   install-autostart    start bot + HUD automatically at every boot (systemd, needs sudo)
 #   uninstall-autostart  remove the boot service again
 #
-# Attach to a session:  tmux attach -t orb-bot   |   tmux attach -t orb-hud
+# Attach to a session:  tmux attach -t orb-rk-bot   |   tmux attach -t orb-rk-hud
 # Detach again:         Ctrl+B, then D
 
 set -euo pipefail
 
-BOT_SESSION="orb-bot"
-HUD_SESSION="orb-hud"
-HUD_PORT=8050
-SERVICE_NAME="orb-trading-hub"
+BOT_SESSION="orb-rk-bot"
+HUD_SESSION="orb-rk-hud"
+HUD_PORT=8052
+SERVICE_NAME="orb-ranked-hub"
 OANDA_HOST="api-fxpractice.oanda.com"
 
 # Always run from the folder this script lives in (the repo root)

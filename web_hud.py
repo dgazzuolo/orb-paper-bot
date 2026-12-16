@@ -40,7 +40,7 @@ LAST_ENTRY_MIN = _hhmm_to_min(LAST_ENTRY_HHMM)
 EOD_MIN = _hhmm_to_min(EOD_FLATTEN_HHMM)
 
 HOST = "127.0.0.1"
-PORT = 8050
+PORT = 8052  # ORB Classic uses 8050, Range Filter 8051
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "bot_state.db"
 HTML_PATH = BASE_DIR / "hud.html"
