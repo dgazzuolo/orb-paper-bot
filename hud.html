@@ -455,6 +455,19 @@
       box-shadow: 0 0 12px var(--accent-glow);
     }
 
+    /* Pairs the bot entered a trade on today: outlined so they stand out at a glance */
+    .pair-tab.traded-closed {
+      outline: 2px solid #ffb84d;
+      outline-offset: 1px;
+      color: var(--text);
+    }
+    .pair-tab.traded-open {
+      outline: 2px solid #10f5a0;
+      outline-offset: 1px;
+      color: var(--text);
+      box-shadow: 0 0 10px rgba(16, 245, 160, 0.45);
+    }
+
     /* ORB Range Quality Pill (#2) */
     .orb-quality-pill {
       padding: 3px 8px;
@@ -1208,6 +1221,19 @@
       if (btn) selectPairFromTape(btn.dataset.pair);
     });
 
+    // Outline the pair tabs that had a trade entered today: green = still open, amber = closed.
+    function markTradedTabs(radar) {
+      const states = {};
+      (radar || []).forEach((r) => { states[r.symbol] = r.state; });
+      document.querySelectorAll(".pair-tab").forEach((b) => {
+        const s = states[b.dataset.pair];
+        b.classList.toggle("traded-open", s === "open");
+        b.classList.toggle("traded-closed", s === "closed");
+        const base = b.title.replace(/ · TRADED.*$/, "");
+        b.title = s === "open" ? `${base} · TRADED (OPEN)` : s === "closed" ? `${base} · TRADED (CLOSED)` : base;
+      });
+    }
+
     // ============================================================
     // PAIR RADAR: every pair's price vs its opening range, coloured by bot state
     //   centre = range middle, solid ring = range high/low edge,
@@ -1669,6 +1695,94 @@
       ctx.font = "bold 10px monospace";
       ctx.textAlign = "left";
       ctx.fillText(last.c.toFixed(dec), w - padR + 6, lastY - 4);
+
+      drawChartMarks(ctx, mkt.chart_marks || [], candles, { padL, padR, padT, padB, w, h, step, bodyW, yOf, dec });
+    }
+
+    // ============================================================
+    // CHART LABELS: breakout / confirmation text sits 6 bars to the right of its
+    // candle, joined to the candle's close by a thin pointer line, so no candle is hidden.
+    // ============================================================
+    const MARK_OFFSET_BARS = 6;
+    const MARK_COLORS = {
+      breakout: "#ffb84d",
+      confirm: "#10f5a0",
+      fade: "#ff5c8a",
+      fail: "#7b8fb2",
+    };
+    function drawChartMarks(ctx, marks, candles, g) {
+      const placed = [];
+      const th = 13;
+      const top = g.padT;
+      const bottom = g.h - g.padB - th;
+      const overlaps = (r) => placed.some((p) =>
+        r.x < p.x + p.w && r.x + r.w > p.x && r.y < p.y + p.h && r.y + r.h > p.y);
+
+      ctx.font = "bold 9px monospace";
+      marks.forEach((mk) => {
+        const idx = candles.findIndex((c) => c.date === mk.date && c.min === mk.min);
+        if (idx < 0) return;
+        const col = MARK_COLORS[mk.kind] || "#e8eefc";
+        const cx = g.padL + g.step * idx + g.step / 2;
+        const ax = cx + g.bodyW / 2 + 2;          // just right of the candle body
+        const ay = g.yOf(mk.price);
+        const text = `${mk.text} ${mk.price.toFixed(g.dec)}`;
+        const tw = ctx.measureText(text).width + 8;
+
+        // 6 bars right of the candle; near the right edge, flip to 6 bars left instead
+        const plotRight = g.w - g.padR - 2;
+        let lx = cx + g.step * MARK_OFFSET_BARS;
+        if (lx + tw > plotRight) {
+          lx = Math.min(lx, plotRight - tw);
+          if (lx < ax + 10) lx = cx - g.step * MARK_OFFSET_BARS - tw;
+        }
+        lx = Math.max(g.padL, lx);
+        // Up moves label above the price, down moves below, away from the candles
+        const away = mk.dir === -1 ? 1 : -1;
+        let ly = away === 1 ? ay + 12 : ay - 12 - th;
+        ly = Math.max(top, Math.min(bottom, ly));
+        const rect = { x: lx, y: ly, w: tw, h: th };
+        // Stack away from labels already drawn; flip direction if the chart edge is hit
+        let stepDir = away;
+        for (let i = 0; i < 8 && overlaps(rect); i++) {
+          const ny = rect.y + stepDir * (th + 3);
+          if (ny < top || ny > bottom) { stepDir = -stepDir; continue; }
+          rect.y = ny;
+        }
+        placed.push(rect);
+
+        // Thin pointer line from the label back to the price, with a small arrowhead
+        const ex = rect.x > ax ? rect.x : rect.x + rect.w;
+        const ey = rect.y + th / 2;
+        ctx.save();
+        ctx.strokeStyle = col;
+        ctx.fillStyle = col;
+        ctx.globalAlpha = 0.85;
+        ctx.lineWidth = 0.75;
+        ctx.beginPath();
+        ctx.moveTo(ex, ey);
+        ctx.lineTo(ax, ay);
+        ctx.stroke();
+        const ang = Math.atan2(ay - ey, ax - ex);
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(ax - 5 * Math.cos(ang - 0.45), ay - 5 * Math.sin(ang - 0.45));
+        ctx.lineTo(ax - 5 * Math.cos(ang + 0.45), ay - 5 * Math.sin(ang + 0.45));
+        ctx.closePath();
+        ctx.fill();
+
+        // Label chip: see-through dark backing so candles behind it still show
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = "rgba(6, 10, 17, 0.72)";
+        ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 0.75;
+        ctx.strokeRect(rect.x + 0.5, rect.y + 0.5, rect.w - 1, rect.h - 1);
+        ctx.fillStyle = col;
+        ctx.textAlign = "left";
+        ctx.fillText(text, rect.x + 4, rect.y + 9.5);
+        ctx.restore();
+      });
     }
 
     function drawMonteCarloFan() {
@@ -1743,6 +1857,7 @@
         latestState = data;
         recordRadarTrails(data.radar);
         renderPairTabs(data.pairs);
+        markTradedTabs(data.radar);
 
         const sig = data.alert_signals || {};
         if (prevSignals.trades_today !== null && sig.trades_today > prevSignals.trades_today) {

@@ -279,7 +279,50 @@ def apply_bot_state(market: dict, bot_row: dict, now_ny: datetime) -> dict:
         dict(c, is_orb=(c.get("date") == m.get("orb_date") and RANGE_START_MIN <= c.get("min", -1) < RANGE_END_MIN))
         for c in m.get("candles", [])
     ]
+    m["chart_marks"] = build_chart_marks(m, today)
     return m
+
+
+def build_chart_marks(m: dict, today: str) -> list:
+    """
+    Text labels for the HUD's 5m chart. Each mark names a candle (date + start minute)
+    and the price it points at; the HUD draws the label 6 bars to the right of that
+    candle with a thin pointer line back to the price, so the candles stay visible.
+    """
+    bk_dir = int(m.get("bk_dir") or 0)
+    if m.get("orb_date") != today or bk_dir == 0:
+        return []
+    candles = [c for c in m.get("candles", []) if c.get("date") == today]
+    by_min = {c["min"]: c for c in candles}
+    last_min = candles[-1]["min"] if candles else None  # still-forming candle
+    arrow = "\u25b2" if bk_dir == 1 else "\u25bc"
+    bot = m.get("bot") or {}
+    phase = bot.get("phase")
+    status = bot.get("pos_status")
+    traded = status in ("OPEN", "CLOSED", "SKIPPED")
+
+    def mark(c, kind, text, direction):
+        return {"date": today, "min": c["min"], "price": c["c"], "kind": kind, "text": text, "dir": direction}
+
+    marks = []
+    # The breakout is the 15m close at the breakout time = the last 5m candle of that 15m bar
+    bk = by_min.get(BK_CLOSE_MIN - 5)
+    if bk:
+        marks.append(mark(bk, "breakout", f"BREAKOUT {arrow}", bk_dir))
+    # Confirmation = the 5m candle that closes at the confirm time
+    cf = by_min.get(CF_CLOSE_MIN - 5)
+    if cf:
+        ok = None
+        if phase == 5 or traded:
+            ok = True
+        elif phase == 6:
+            ok = False
+        elif not bot and cf["min"] != last_min:
+            ok = (cf["c"] > m["orb_high"]) if bk_dir == 1 else (cf["c"] < m["orb_low"])
+        if ok is not None:
+            marks.append(mark(cf, "confirm" if ok else "fail",
+                              "CONFIRMED \u2713" if ok else "NOT CONFIRMED \u2717", bk_dir))
+    return marks
 
 
 def build_radar_entry(m: dict, today: str) -> dict:
