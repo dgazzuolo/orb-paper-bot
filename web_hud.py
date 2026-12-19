@@ -16,6 +16,7 @@ except Exception:
 
 from bot_state_store import is_stale, load_pair_states
 import spotify_control
+import trade_alerts
 from config import (
     BREAKOUT_CLOSE_HHMM,
     CONFIRM_CLOSE_HHMM,
@@ -760,7 +761,7 @@ class HudHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
-        if parsed.path != "/api/spotify":
+        if parsed.path not in ("/api/spotify", "/api/alerts"):
             self.send_response(404)
             self.end_headers()
             return
@@ -777,12 +778,31 @@ class HudHandler(BaseHTTPRequestHandler):
         except (ValueError, TypeError):
             self._send_json({"ok": False, "message": "bad request"}, 400)
             return
+        if parsed.path == "/api/alerts":
+            if action == "toggle":
+                trade_alerts.set_enabled(not trade_alerts.is_enabled())
+                self._send_json({"ok": True, "message": ""})
+            elif action == "test":
+                self._send_json(trade_alerts.test_alert())
+            else:
+                self._send_json({"ok": False, "message": f"Unknown action: {action}"})
+            return
         self._send_json(spotify_control.run_action(action, link))
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/api/spotify":
             self._send_json(spotify_control.get_status())
+            return
+
+        if parsed.path == "/api/alerts":
+            self._send_json(
+                {
+                    "available": trade_alerts.platform_supported(),
+                    "enabled": trade_alerts.is_enabled(),
+                    "recent": trade_alerts.recent_alerts(),
+                }
+            )
             return
 
         if parsed.path == "/api/state":
@@ -819,6 +839,7 @@ def main() -> None:
     url = f"http://{HOST}:{PORT}"
     print(f"Day Trade Dan's Trading Hub live at {url}")
     print("Press Ctrl+C in this terminal to stop the HUD server.")
+    trade_alerts.start(DB_PATH)
     webbrowser.open(url)
     try:
         server.serve_forever()

@@ -54,3 +54,6 @@ BE_TRIGGER_R: float = 1.00
 # News Blackout Windows (ET HH:MM strings)
 NEWS_BLACKOUT_TIMES: List[str] = []
 NEWS_BLACKOUT_WINDOW_MINS = 5
+
+# Spoken name for the trade alerts on the Linux PC speakers (trade_alerts.py)
+BOT_SPOKEN_NAME = "Orb classic"

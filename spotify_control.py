@@ -293,6 +293,46 @@ def launch_spotify(uri: str | None = None) -> None:
     )
 
 
+def pause_if_playing() -> bool:
+    """Pause Spotify if it is playing. Returns True only if this call paused it.
+
+    Used by trade_alerts.py so spoken alerts aren't drowned out. Never raises.
+    """
+    try:
+        conn = _connect()
+    except SpotifyError:
+        return False
+    try:
+        if not _spotify_running(conn):
+            return False
+        reply = conn.send_and_get_reply(
+            Properties(_player_address()).get("PlaybackStatus"), timeout=DBUS_TIMEOUT_S
+        )
+        if str(_unvariant(unwrap_msg(reply)[0])) != "Playing":
+            return False
+        _call(conn, "Pause")
+        return True
+    except Exception:  # noqa: BLE001 - an alert must never fail because of music
+        return False
+    finally:
+        conn.close()
+
+
+def resume() -> None:
+    """Start Spotify playing again (after pause_if_playing returned True). Never raises."""
+    try:
+        conn = _connect()
+    except SpotifyError:
+        return
+    try:
+        if _spotify_running(conn):
+            _call(conn, "Play")
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        conn.close()
+
+
 _SIMPLE_ACTIONS = {"playpause": "PlayPause", "next": "Next", "previous": "Previous"}
 
 

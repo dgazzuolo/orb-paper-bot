@@ -760,6 +760,8 @@
       <button class="ctrl-btn" id="crtToggleBtn" title="Toggle CRT Scanlines [C]">CRT: OFF</button>
       <button class="ctrl-btn" id="soundToggleBtn" title="Toggle Harmonic Audio Chimes [M]">CHIME: OFF</button>
       <button class="ctrl-btn" id="soundTestBtn" title="Preview Audio Chime">TEST CHIME</button>
+      <button class="ctrl-btn" id="alertsToggleBtn" title="Spoken trade alerts on the Linux PC speakers (switch is shared by all bots)">🔊 ALERTS: —</button>
+      <button class="ctrl-btn" id="alertsTestBtn" title="Play a test alert on the Linux PC speakers">TEST ALERT</button>
       <span class="badge live" id="dbBadge">DB: CHECKING...</span>
       <span class="badge" id="latencyBadge">OANDA: — ms</span>
       <span class="badge" id="phaseBadge">SESSION: —</span>
@@ -2291,6 +2293,56 @@
     });
     refreshMusic();
     scheduleMusicPoll();
+
+    // ============================================================
+    // PROJECT #6: SPOKEN TRADE ALERTS (played by the HUD server on the
+    // Linux PC speakers, so they work even with no HUD tab open).
+    // ============================================================
+    const alertsToggleBtn = document.getElementById("alertsToggleBtn");
+    const alertsTestBtn = document.getElementById("alertsTestBtn");
+    const alertsBaseTitle = "Spoken trade alerts on the Linux PC speakers (switch is shared by all bots)";
+
+    function renderAlerts(a) {
+      if (!a.available) {
+        alertsToggleBtn.textContent = "🔇 ALERTS: N/A";
+        alertsToggleBtn.classList.remove("active");
+        alertsToggleBtn.title = "Speaker alerts only work on the Linux PC.";
+        alertsTestBtn.disabled = true;
+        return;
+      }
+      alertsToggleBtn.textContent = a.enabled ? "🔊 ALERTS: ON" : "🔇 ALERTS: OFF";
+      alertsToggleBtn.classList.toggle("active", a.enabled);
+      const recent = (a.recent || []).slice(0, 6).map((r) => `${r.time} ${r.text}`);
+      alertsToggleBtn.title = recent.length
+        ? `${alertsBaseTitle}\n\nRecent:\n${recent.join("\n")}`
+        : `${alertsBaseTitle}\n\nNo alerts since this HUD started.`;
+      alertsTestBtn.disabled = !a.enabled;
+    }
+
+    async function refreshAlerts() {
+      try {
+        const res = await fetch("/api/alerts", { cache: "no-store" });
+        if (res.ok) renderAlerts(await res.json());
+      } catch (e) { /* HUD server restarting; try again next poll */ }
+    }
+
+    async function sendAlertsAction(action) {
+      try {
+        const res = await fetch("/api/alerts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-HUD-Request": "1" },
+          body: JSON.stringify({ action }),
+        });
+        const out = await res.json();
+        if (!out.ok && out.message) alert(out.message);
+      } catch (e) { /* ignore; the next poll shows the real state */ }
+      refreshAlerts();
+    }
+
+    alertsToggleBtn.addEventListener("click", () => sendAlertsAction("toggle"));
+    alertsTestBtn.addEventListener("click", () => sendAlertsAction("test"));
+    refreshAlerts();
+    setInterval(refreshAlerts, 10000);
 
     function animate() {
       drawPairRadar();
