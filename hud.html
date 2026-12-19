@@ -672,6 +672,74 @@
     }
     .ribbon-sep { color: var(--cyan); margin: 0 14px; font-weight: 800; }
 
+    /* Project #5: Spotify music drawer (controls the Spotify app on the Linux PC) */
+    .music-drawer { top: 56px; }
+    .music-now {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .music-art {
+      width: 72px;
+      height: 72px;
+      flex: none;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel-2) center / cover no-repeat;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 26px;
+      color: var(--muted);
+    }
+    .music-meta { min-width: 0; font-size: 11px; line-height: 1.45; }
+    .music-meta strong {
+      display: block;
+      color: var(--text);
+      font-size: 12.5px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .music-meta span { display: block; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .music-meta .music-state { color: var(--emerald); font-weight: 800; letter-spacing: 0.06em; font-size: 10px; }
+    .music-transport { display: flex; gap: 8px; margin-bottom: 12px; }
+    .music-transport .sim-reset { font-size: 14px; padding: 6px 0; }
+    .music-transport .sim-reset:disabled, .music-link-row .sim-reset:disabled { opacity: 0.4; cursor: default; }
+    .music-link-row { display: flex; gap: 6px; margin-bottom: 6px; }
+    .music-link-row input {
+      flex: 1;
+      min-width: 0;
+      padding: 6px 8px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 11px;
+    }
+    .music-link-row input:focus { outline: none; border-color: var(--cyan); }
+    .music-link-row .sim-reset { flex: none; padding: 6px 12px; }
+    .music-msg { min-height: 15px; font-size: 10.5px; color: var(--muted); margin-bottom: 8px; line-height: 1.4; }
+    .music-msg.err { color: var(--crimson); }
+    .music-recent-title { font-size: 10px; color: var(--muted); letter-spacing: 0.08em; margin-bottom: 4px; }
+    .music-recent { display: flex; flex-direction: column; gap: 4px; max-height: 210px; overflow-y: auto; }
+    .music-recent-item { display: flex; gap: 4px; }
+    .music-recent-item button {
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 11px;
+      border-radius: 6px;
+      cursor: pointer;
+      padding: 5px 8px;
+    }
+    .music-recent-item .music-recent-play { flex: 1; min-width: 0; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .music-recent-item .music-recent-forget { flex: none; color: var(--muted); }
+    .music-recent-item button:hover { border-color: var(--cyan); }
+
     @media (max-width: 1240px) {
       .grid-top, .grid-bottom { grid-template-columns: 1fr; }
     }
@@ -687,6 +755,7 @@
     <div class="badges">
       <button class="ctrl-btn" id="focusToggleBtn" title="Focus Mode [F]: Expand Neural Shell & Chart">FOCUS [F]</button>
       <button class="ctrl-btn" id="simToggleBtn" title="What-If Scale-Out Simulator [S]">SIMULATOR [S]</button>
+      <button class="ctrl-btn" id="musicToggleBtn" title="Spotify music controls [P]">♪ MUSIC [P]</button>
       <button class="ctrl-btn" id="themeCycleBtn" title="Cycle Accent Theme [T]">THEME: EMERALD</button>
       <button class="ctrl-btn" id="crtToggleBtn" title="Toggle CRT Scanlines [C]">CRT: OFF</button>
       <button class="ctrl-btn" id="soundToggleBtn" title="Toggle Harmonic Audio Chimes [M]">CHIME: OFF</button>
@@ -729,6 +798,38 @@
     <div class="sim-actions">
       <button class="sim-reset" id="simResetBtn">RESET 30/30/30/10 DEFAULTS</button>
     </div>
+  </aside>
+
+  <!-- Project #5: Spotify music drawer. Controls the Spotify app on the Linux PC; never touches the bot. -->
+  <aside class="sim-drawer music-drawer" id="musicDrawer">
+    <div class="sim-title">
+      <span>♪ SPOTIFY</span>
+      <button class="ctrl-btn" id="musicCloseBtn" style="padding:2px 8px;">✕</button>
+    </div>
+    <div class="music-now">
+      <div class="music-art" id="musicArt">♪</div>
+      <div class="music-meta">
+        <span class="music-state" id="musicState">CHECKING…</span>
+        <strong id="musicTitle">—</strong>
+        <span id="musicArtist"></span>
+        <span id="musicAlbum"></span>
+      </div>
+    </div>
+    <div class="music-transport">
+      <button class="sim-reset" id="musicPrevBtn" title="Previous track">⏮</button>
+      <button class="sim-reset" id="musicPlayBtn" title="Play / pause">⏯</button>
+      <button class="sim-reset" id="musicNextBtn" title="Next track">⏭</button>
+    </div>
+    <div class="sim-actions" id="musicLaunchRow" style="margin:0 0 12px;display:none;">
+      <button class="sim-reset" id="musicLaunchBtn">OPEN SPOTIFY</button>
+    </div>
+    <div class="music-link-row">
+      <input type="text" id="musicLinkInput" placeholder="Paste a Spotify playlist link" autocomplete="off" spellcheck="false" />
+      <button class="sim-reset" id="musicLinkBtn">PLAY</button>
+    </div>
+    <div class="music-msg" id="musicMsg">In Spotify: Share → Copy link to playlist, then paste it here.</div>
+    <div class="music-recent-title">RECENT (SHARED BY ALL BOT HUDS)</div>
+    <div class="music-recent" id="musicRecent"></div>
   </aside>
 
   <div class="grid-top">
@@ -948,7 +1049,8 @@
       }
       else if (k === "f") toggleFocusMode();
       else if (k === "m") soundToggleBtn.click();
-      else if (k === "s") simDrawer.classList.toggle("open");
+      else if (k === "s") simToggleBtn.click();
+      else if (k === "p") toggleMusicDrawer();
       else if (k === "t") cycleTheme();
       else if (k === "c") toggleCrt();
     });
@@ -1048,7 +1150,9 @@
       }
     }
 
-    simToggleBtn.addEventListener("click", () => simDrawer.classList.toggle("open"));
+    simToggleBtn.addEventListener("click", () => {
+      if (simDrawer.classList.toggle("open")) closeMusicDrawer();
+    });
     simCloseBtn.addEventListener("click", () => simDrawer.classList.remove("open"));
     simRiskSlider.addEventListener("input", onSimInput);
     simRunnerSlider.addEventListener("input", onSimInput);
@@ -2016,6 +2120,177 @@
       );
       refreshTelemetry();
     }
+
+    // ============================================================
+    // PROJECT #5: SPOTIFY MUSIC DRAWER [P]
+    // Talks to /api/spotify on this HUD's server, which controls the
+    // Spotify app on the Linux PC. Nothing here touches the bot or OANDA.
+    // ============================================================
+    const musicDrawer = document.getElementById("musicDrawer");
+    const musicToggleBtn = document.getElementById("musicToggleBtn");
+    const musicEls = {
+      art: document.getElementById("musicArt"),
+      state: document.getElementById("musicState"),
+      title: document.getElementById("musicTitle"),
+      artist: document.getElementById("musicArtist"),
+      album: document.getElementById("musicAlbum"),
+      prev: document.getElementById("musicPrevBtn"),
+      play: document.getElementById("musicPlayBtn"),
+      next: document.getElementById("musicNextBtn"),
+      launchRow: document.getElementById("musicLaunchRow"),
+      launch: document.getElementById("musicLaunchBtn"),
+      input: document.getElementById("musicLinkInput"),
+      linkBtn: document.getElementById("musicLinkBtn"),
+      msg: document.getElementById("musicMsg"),
+      recent: document.getElementById("musicRecent"),
+    };
+    let musicBusy = false;
+    let musicPollTimer = null;
+    let musicRecentSignature = "";
+    let musicLastArt = "";
+
+    function setMusicMsg(text, isError = false) {
+      musicEls.msg.textContent = text || "";
+      musicEls.msg.classList.toggle("err", Boolean(isError));
+    }
+
+    function renderMusicRecent(recent) {
+      const signature = JSON.stringify(recent || []);
+      if (signature === musicRecentSignature) return;
+      musicRecentSignature = signature;
+      musicEls.recent.replaceChildren();
+      if (!recent || recent.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "music-msg";
+        empty.textContent = "No playlists yet.";
+        musicEls.recent.appendChild(empty);
+        return;
+      }
+      recent.forEach((item) => {
+        const row = document.createElement("div");
+        row.className = "music-recent-item";
+        const playBtn = document.createElement("button");
+        playBtn.className = "music-recent-play";
+        playBtn.textContent = `▶ ${item.name}`;
+        playBtn.title = `${item.kind}: ${item.name}`;
+        playBtn.addEventListener("click", () => sendMusicAction("play_link", item.uri));
+        const forgetBtn = document.createElement("button");
+        forgetBtn.className = "music-recent-forget";
+        forgetBtn.textContent = "✕";
+        forgetBtn.title = "Remove from this list";
+        forgetBtn.addEventListener("click", () => sendMusicAction("forget", item.uri));
+        row.append(playBtn, forgetBtn);
+        musicEls.recent.appendChild(row);
+      });
+    }
+
+    function renderMusicStatus(s) {
+      const playing = s.running && s.playback === "Playing";
+      musicToggleBtn.classList.toggle("active", playing);
+      musicToggleBtn.textContent = playing ? "♪ PLAYING [P]" : "♪ MUSIC [P]";
+      renderMusicRecent(s.recent);
+
+      let stateText;
+      if (!s.ok) stateText = "UNAVAILABLE";
+      else if (!s.running) stateText = "SPOTIFY CLOSED";
+      else stateText = s.playback === "Playing" ? "▶ PLAYING" : s.playback === "Paused" ? "❚❚ PAUSED" : "■ STOPPED";
+      musicEls.state.textContent = stateText;
+      musicEls.state.style.color = playing ? "var(--emerald)" : "var(--muted)";
+
+      musicEls.title.textContent = (s.running && s.title) || (s.ok ? (s.running ? "Nothing playing" : "Spotify isn't open") : "—");
+      musicEls.artist.textContent = s.running ? s.artist || "" : "";
+      musicEls.album.textContent = s.running ? s.album || "" : "";
+
+      const art = s.running && s.art_url && s.art_url.startsWith("https://") ? s.art_url : "";
+      if (art !== musicLastArt) {
+        musicLastArt = art;
+        musicEls.art.style.backgroundImage = art ? `url("${art.replace(/"/g, "%22")}")` : "";
+        musicEls.art.textContent = art ? "" : "♪";
+      }
+
+      const canControl = s.ok && s.running;
+      [musicEls.prev, musicEls.play, musicEls.next].forEach((b) => { b.disabled = !canControl || musicBusy; });
+      musicEls.launchRow.style.display = s.ok && !s.running ? "flex" : "none";
+      musicEls.linkBtn.disabled = !s.ok || musicBusy;
+      if (!s.ok && s.error) setMusicMsg(s.error, true);
+    }
+
+    async function refreshMusic() {
+      try {
+        const res = await fetch("/api/spotify", { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        renderMusicStatus(await res.json());
+      } catch (e) {
+        musicEls.state.textContent = "HUD SERVER OFFLINE";
+      }
+    }
+
+    function scheduleMusicPoll() {
+      clearTimeout(musicPollTimer);
+      // Poll often while the drawer is open, gently otherwise (keeps the ♪ button current).
+      musicPollTimer = setTimeout(async () => {
+        await refreshMusic();
+        scheduleMusicPoll();
+      }, musicDrawer.classList.contains("open") ? 2500 : 10000);
+    }
+
+    async function sendMusicAction(action, link = "") {
+      if (musicBusy) return;
+      musicBusy = true;
+      [musicEls.prev, musicEls.play, musicEls.next, musicEls.linkBtn].forEach((b) => { b.disabled = true; });
+      if (action === "play_link") setMusicMsg("Starting…");
+      try {
+        const res = await fetch("/api/spotify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-HUD-Request": "1" },
+          body: JSON.stringify({ action, link }),
+        });
+        const out = await res.json();
+        if (!out.ok) setMusicMsg(out.message || "Spotify didn't respond.", true);
+        else if (out.message) setMusicMsg(out.message);
+        else if (action === "play_link") setMusicMsg("");
+        if (out.ok && action === "play_link") musicEls.input.value = "";
+      } catch (e) {
+        setMusicMsg("Couldn't reach the HUD server.", true);
+      } finally {
+        musicBusy = false;
+        // Spotify needs a moment to switch track or start up before it reports the change.
+        setTimeout(refreshMusic, action === "launch" || action === "play_link" ? 1500 : 400);
+        if (action === "launch" || action === "play_link") setTimeout(refreshMusic, 5000);
+        refreshMusic();
+      }
+    }
+
+    function closeMusicDrawer() {
+      musicDrawer.classList.remove("open");
+      scheduleMusicPoll();
+    }
+
+    function toggleMusicDrawer() {
+      const open = musicDrawer.classList.toggle("open");
+      if (open) {
+        simDrawer.classList.remove("open");
+        refreshMusic();
+      }
+      scheduleMusicPoll();
+    }
+
+    musicToggleBtn.addEventListener("click", toggleMusicDrawer);
+    document.getElementById("musicCloseBtn").addEventListener("click", closeMusicDrawer);
+    musicEls.prev.addEventListener("click", () => sendMusicAction("previous"));
+    musicEls.play.addEventListener("click", () => sendMusicAction("playpause"));
+    musicEls.next.addEventListener("click", () => sendMusicAction("next"));
+    musicEls.launch.addEventListener("click", () => sendMusicAction("launch"));
+    musicEls.linkBtn.addEventListener("click", () => {
+      const link = musicEls.input.value.trim();
+      if (!link) { setMusicMsg("Paste a Spotify playlist link first.", true); return; }
+      sendMusicAction("play_link", link);
+    });
+    musicEls.input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") musicEls.linkBtn.click();
+    });
+    refreshMusic();
+    scheduleMusicPoll();
 
     function animate() {
       drawPairRadar();

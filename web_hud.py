@@ -15,6 +15,7 @@ except Exception:
     OandaPracticeClient = None
 
 from bot_state_store import is_stale, load_pair_states
+import spotify_control
 from config import (
     BREAKOUT_CLOSE_HHMM,
     CONFIRM_CLOSE_HHMM,
@@ -700,7 +701,7 @@ def build_telemetry_payload(selected_pair: str = PAIRS[0]) -> dict:
         f"RISK_STATE [{session_date}]: NAV ${live_nav:,.2f} · TRADES {trades_today} · OPEN {open_trade_count} · "
         f"RISK ${risk_used_usd:.2f}/${daily_risk_cap_usd:.0f} · HALTED={daily_halted}"
     )
-    ribbon_items.append("SHORTCUTS: [1-9, 0] PAIR · [F] FOCUS MODE · [S] SIMULATOR · [M] CHIME · [T] THEME · [C] CRT")
+    ribbon_items.append("SHORTCUTS: [1-9, 0] PAIR · [F] FOCUS MODE · [S] SIMULATOR · [P] MUSIC · [M] CHIME · [T] THEME · [C] CRT")
 
     any_breakout = any(pair_snapshots[p]["breakout_active"] for p in PAIRS)
 
@@ -748,8 +749,42 @@ def build_telemetry_payload(selected_pair: str = PAIRS[0]) -> dict:
 
 
 class HudHandler(BaseHTTPRequestHandler):
+    def _send_json(self, obj: dict, status: int = 200) -> None:
+        payload = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path != "/api/spotify":
+            self.send_response(404)
+            self.end_headers()
+            return
+        # The custom header forces a CORS preflight, which this server never
+        # approves, so other websites open in the browser can't press buttons here.
+        if self.headers.get("X-HUD-Request") != "1":
+            self._send_json({"ok": False, "message": "forbidden"}, 403)
+            return
+        try:
+            length = min(int(self.headers.get("Content-Length") or 0), 4096)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            action = str(body.get("action") or "")
+            link = str(body.get("link") or "")
+        except (ValueError, TypeError):
+            self._send_json({"ok": False, "message": "bad request"}, 400)
+            return
+        self._send_json(spotify_control.run_action(action, link))
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
+        if parsed.path == "/api/spotify":
+            self._send_json(spotify_control.get_status())
+            return
+
         if parsed.path == "/api/state":
             qs = parse_qs(parsed.query)
             pair = qs.get("pair", [PAIRS[0]])[0]
