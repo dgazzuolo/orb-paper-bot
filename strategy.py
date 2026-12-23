@@ -15,6 +15,7 @@ from config import (
     LAST_ENTRY_HHMM,
     LONDON_FILTER_ENABLED,
     LONDON_OPEN_HHMM,
+    MAX_SPREAD_FRACTION_OF_R,
     MAX_TRADES_PER_CURRENCY_DIRECTION,
     NEWS_BLACKOUT_TIMES,
     NEWS_BLACKOUT_WINDOW_MINS,
@@ -74,6 +75,15 @@ def london_agrees(direction: int, breakout_close: float, london_open: Optional[f
     if london_open is None:
         return False
     return (breakout_close - london_open) * direction > 0
+
+
+def spread_cost_ok(spread: float, r_distance: float) -> Tuple[bool, float]:
+    """(allowed, spread as a fraction of 1R) for the MAX_SPREAD_FRACTION_OF_R limit."""
+    if r_distance <= 0:
+        return False, 0.0
+    # Rounded so float noise can't flip a spread that is exactly at the limit.
+    cost = round(spread / r_distance, 4)
+    return MAX_SPREAD_FRACTION_OF_R is None or cost <= MAX_SPREAD_FRACTION_OF_R, cost
 
 
 @dataclass
@@ -457,6 +467,15 @@ class ORBStrategyEngine:
             s.pos_status = "SKIPPED"
             s.exit_reason = f"RISK BLOCK: {reason}"
             return False
+
+        cheap_enough, cost = spread_cost_ok(px["spread"], abs(exec_price - stop_px))
+        if not cheap_enough:
+            self._skip_entry(
+                sym,
+                f"SPREAD LIMIT: spread is {cost:.1%} of 1R (max {MAX_SPREAD_FRACTION_OF_R:.0%})",
+            )
+            return False
+        self._log(sym, f"Spread cost: {cost:.1%} of 1R")
 
         resp = self.client.place_market_order(
             instrument=sym,

@@ -11,6 +11,7 @@ Automated paper-trading engine implementing a **15-minute Opening Range Breakout
   - **15:55 ET:** Flattens all open positions and emails a daily summary.
 - **London-direction filter (`LONDON_FILTER_ENABLED`):** a 09:45 breakout is taken only if it agrees with the move since the London open (first 15m bar at/after `03:00 ET`): longs need the breakout close above that bar's open, shorts below it.
 - **Ranked entries:** pairs that confirm at 09:50 are entered strongest breakout first (confirmation close beyond the range edge ÷ range height), not in `SYMBOLS` order. A pair is skipped if it would put more than `MAX_TRADES_PER_CURRENCY_DIRECTION` (1) trades on the same currency in the same direction, e.g. a second "short USD" trade.
+- **Spread limit:** an entry is skipped if the live spread is more than `MAX_SPREAD_FRACTION_OF_R` (5%) of 1R. The skipped pair doesn't use a currency slot or a daily trade.
 - **Stop-Loss:** `rangeMid ± (spread + buffer pips)`.
 - **Profit Taking & Runner:**
   - Close **30%** at **+1.00R**

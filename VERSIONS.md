@@ -6,7 +6,9 @@ alerts, chart labels) don't change trading and are listed only for context.
 
 | Tag | Date | Trading rules |
 |---|---|---|
-| `2026-12-19-ranked-rules` | 2026-12-19 | **Current.** Adds the ORB RANKED premise: 09:45 breakout must agree with the move since the 03:00 ET London open; setups confirming at 09:50 are entered strongest breakout first; max 1 trade per currency per direction. |
+| `2026-12-23-spread-limit` | 2026-12-23 | **Current.** Ranked rules plus a spread limit: an entry is skipped when the live spread is more than 5% of 1R. Expect far fewer trades. |
+| `2026-12-23-before-spread-limit` | 2026-12-23 | Same trading rules as `2026-12-19-ranked-rules`. |
+| `2026-12-19-ranked-rules` | 2026-12-19 | Adds the ORB RANKED premise: 09:45 breakout must agree with the move since the 03:00 ET London open; setups confirming at 09:50 are entered strongest breakout first; max 1 trade per currency per direction. |
 | `2026-12-19-before-ranked-rules` | 2026-12-19 | Classic ORB: 08:00–09:30 range, 09:45 breakout, 09:50 confirmation, entries in pair-list order. 30/30/30% at 1R/1.5R/2R + 10% runner, break-even at 1R, 3.9% daily loss limit, flat 15:55. Includes the Spotify (#5) and spoken alerts (#6) HUD features. |
 
 Earlier milestones (commits, no tag): `0b3917b` 3.9% daily loss limit (2026-12-12) ·

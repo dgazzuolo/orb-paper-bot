@@ -445,6 +445,65 @@ def test_ranked_entries() -> None:
     print("  GBP_USD (0.50) entered first; EUR_USD and USD_JPY skipped (short USD); EUR_JPY entered\n")
 
 
+def test_spread_limit() -> None:
+    print("=== 9. SPREAD LIMIT (skip entries costing more than 5% of 1R) ===")
+    from datetime import datetime
+
+    assert config.MAX_SPREAD_FRACTION_OF_R == 0.05
+    assert strategy.spread_cost_ok(0.00010, 0.0020) == (True, 0.05)    # exactly at the limit
+    assert strategy.spread_cost_ok(0.00011, 0.0020)[0] is False
+    assert strategy.spread_cost_ok(0.0, 0.0)[0] is False
+
+    class _Broker:
+        def __init__(self, spreads):
+            self.spreads, self.orders = spreads, []
+
+        def get_pricing(self, sym):
+            sp = self.spreads[sym]
+            return {"bid": 1.1000 - sp / 2, "ask": 1.1000 + sp / 2, "mid": 1.1000, "spread": sp}
+
+        def get_usd_conversion_rate(self, sym):
+            return 1.0
+
+        def place_market_order(self, instrument, direction, units, stop_loss_price, price_decimals):
+            self.orders.append(instrument)
+            px = self.get_pricing(instrument)["ask" if direction == 1 else "bid"]
+            return {"orderFillTransaction": {"price": str(px), "tradeOpened": {"tradeID": "1"}}}
+
+    at = strategy.NY_TZ.localize(datetime(2026, 12, 16, 9, 50, 20))
+
+    def run(spreads, direction):
+        broker = _Broker(spreads)
+        eng = strategy.ORBStrategyEngine(client=broker, risk=risk.AccountRiskState(),
+                                         symbols={s: config.SYMBOLS[s] for s in spreads})
+        for i, sym in enumerate(spreads):  # first pair listed = strongest breakout
+            s = eng.sessions[sym]
+            mid = 1.1000 - direction * 0.0020  # stop roughly 24 pips from entry
+            s.state, s.bk_dir, s.range_hi, s.range_lo = 5, direction, mid + 0.0010, mid - 0.0010
+            eng.pending[sym] = 1.0 - i / 10
+        eng.execute_pending(now_ny=at)
+        return broker, eng
+
+    for direction in (1, -1):
+        # Strongest pair is too expensive: it must not block the cheaper short/long-USD pair
+        broker, eng = run({"GBP_USD": 0.00020, "EUR_USD": 0.00008}, direction)
+        assert broker.orders == ["EUR_USD"], broker.orders
+        gbp = eng.sessions["GBP_USD"]
+        assert gbp.pos_status == "SKIPPED" and "SPREAD LIMIT" in gbp.exit_reason and gbp.active_pos is None
+        assert eng.sessions["EUR_USD"].pos_status == "OPEN" and eng.risk.trades_today == 1
+        # Everything too expensive: no trades and no risk used
+        broker, eng = run({"GBP_USD": 0.00020}, direction)
+        assert broker.orders == [] and eng.risk.trades_today == 0 and eng.risk.risk_used_today_usd == 0
+
+    original = strategy.MAX_SPREAD_FRACTION_OF_R
+    try:
+        strategy.MAX_SPREAD_FRACTION_OF_R = None  # disabled -> trades as before
+        assert run({"GBP_USD": 0.00020}, 1)[0].orders == ["GBP_USD"]
+    finally:
+        strategy.MAX_SPREAD_FRACTION_OF_R = original
+    print("  expensive pair skipped without using a slot; cheaper pair entered instead\n")
+
+
 if __name__ == "__main__":
     test_risk_gates()
     test_scale_out_and_be()
@@ -454,4 +513,5 @@ if __name__ == "__main__":
     test_daily_limits()
     test_london_filter()
     test_ranked_entries()
+    test_spread_limit()
     print("ALL DRY-RUN ASSERTIONS PASSED.")

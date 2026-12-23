@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 
 @dataclass(frozen=True)
@@ -54,6 +54,13 @@ MAX_TRADES_PER_CURRENCY_DIRECTION = 1
 # Wait up to this long after the 09:50 confirmation close for every pair to report
 # before ranking (normally ranking happens within one poll, once no pair is undecided).
 RANKING_WAIT_SECONDS = 90
+
+# Spread cost limit: skip an entry when the live spread is more than this fraction of 1R
+# (the distance from entry to stop). 0.05 = 5%. None disables it. A skipped pair doesn't
+# use up a currency slot or one of the day's trades.
+# Why: a 2020-2026 replay showed no edge before costs, so the spread was the whole loss.
+# The limit brought ORB CLASSIC to about break-even; it does not create a profit.
+MAX_SPREAD_FRACTION_OF_R: Optional[float] = 0.05
 
 # Partial Take-Profit Ladder: 30% @ +1R, 30% @ +1.5R, 30% @ +2R.
 # The 10% runner has no target: it closes when the break-even stop is hit or at EOD flatten.
