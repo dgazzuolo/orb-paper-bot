@@ -504,6 +504,66 @@ def test_spread_limit() -> None:
     print("  expensive pair skipped without using a slot; cheaper pair entered instead\n")
 
 
+def test_activity_log() -> None:
+    print("--- Activity log: plain English, oldest first, newest last ---")
+    import tempfile
+    from pathlib import Path
+
+    import event_log
+
+    def ev(t, pair, msg, day="2026-12-22"):
+        return f"[{day} {t} ET] [{pair}] {msg}\n"
+
+    raw = [
+        "[2026-12-20] New trading session initialized at 08:00 ET | Equity: $14,873.16\n",
+        ev("15:55:12", "USD_CHF", "EOD flatten (15:55 ET): closed remaining runner/position.", "2026-12-21"),
+        "[2026-12-22] New trading session initialized at 08:00 ET | Equity: $15,030.10\n",
+        ev("09:30:14", "EUR_USD", "Range locked (08:00-09:30 ET): Hi=1.07028, Lo=1.06915, Mid=1.06971"),
+        ev("09:30:14", "EUR_USD", "Range filter: range OK: 0.92x the 20-day median"),
+        ev("09:30:15", "GBP_USD", "Range locked (08:00-09:30 ET): Hi=1.28059, Lo=1.27881, Mid=1.27970"),
+        ev("09:30:16", "USD_CHF", "Range locked (08:00-09:30 ET): Hi=0.86479, Lo=0.86332, Mid=0.86406"),
+        ev("09:45:13", "EUR_USD", "BREAKOUT LONG on 09:45 15m close (1.07062 > 1.07028)"),
+        ev("09:45:14", "GBP_USD", "No breakout: 09:45 15m close (1.27937) stayed inside range."),
+        ev("09:45:16", "USD_CHF", "BREAKOUT SHORT on 09:45 15m close (0.86298 < 0.86332)"),
+        ev("09:50:13", "USD_CHF", "Queued for ranking: breakout strength 0.35x range height."),
+        ev("09:50:14", "EUR_USD", "Entry skipped: currency exposure, already short USD."),
+        ev("09:50:14", "USD_CHF", "ORDER FILLED (SHORT): 21552 units @ 0.86270 | Stop: 0.86450 | 1R: 0.00180 | Risk: $45.09 | Trade ID: 13360"),
+        "<html>an OANDA error page</html>\n",
+        ev("13:02:53", "USD_CHF", "TP1 (+1.00R @ 0.86090) hit: closed 6465 units (30%). Remaining: 15087 units."),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "bot.log"
+        reader = event_log.LogReader(path)
+        assert reader.lines() == []  # no log file yet
+        last = ev("13:10:00", "USD_CHF", "Trade 13360 closed at break-even stop (15087 remaining units incl. runner).")
+        path.write_bytes(("".join(raw) + last[:40]).encode())
+        got = event_log.build_events(reader.lines(), "2026-12-22", 3)
+        assert got["day"] == "2026-12-22"
+        assert [(e["time"], e["text"]) for e in got["events"]] == [
+            ("8:00 AM", "New trading day. Account balance $15,030.10."),
+            ("9:30 AM", "Morning price range is set for all 3 pairs."),
+            ("9:45 AM", "EUR/USD broke above the morning range. Possible buy."),
+            ("9:45 AM", "GBP/USD stayed inside the morning range. No trade."),
+            ("9:45 AM", "USD/CHF broke below the morning range. Possible sell."),
+            ("9:50 AM", "Sold USD/CHF at 0.86270. Stop-loss 0.86450, risking $45.09."),
+            ("9:50 AM", "Skipped EUR/USD: another trade is already selling USD."),
+            ("1:02 PM", "USD/CHF hit profit target 1. Closed 30% of the trade."),
+        ], got["events"]
+
+        # A half-written line is picked up once finished; the saved copy of it is not shown twice
+        with open(path, "ab") as f:
+            f.write(last[40:].encode())
+        lines = reader.lines() + [event_log.parse_line(last)]
+        texts = [e["text"] for e in event_log.build_events(reversed(lines), "2026-12-22", 3)["events"]]
+        assert texts[-1] == "The rest of the USD/CHF trade closed at its entry price." and len(texts) == 9, texts
+        # Before anything happens the next morning, the last active day stays on screen
+        assert event_log.build_events(lines, "2026-12-23", 3)["day"] == "2026-12-22"
+        path.write_bytes(raw[3].encode())  # log cleared
+        assert len(reader.lines()) == 1
+    assert event_log.build_events([], "2026-12-23", 3) == {"day": "2026-12-23", "events": []}
+    print("  events translated, merged and in time order\n")
+
+
 if __name__ == "__main__":
     test_risk_gates()
     test_scale_out_and_be()
@@ -514,4 +574,5 @@ if __name__ == "__main__":
     test_london_filter()
     test_ranked_entries()
     test_spread_limit()
+    test_activity_log()
     print("ALL DRY-RUN ASSERTIONS PASSED.")

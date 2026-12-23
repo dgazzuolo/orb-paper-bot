@@ -15,6 +15,7 @@ except Exception:
     OandaPracticeClient = None
 
 from bot_state_store import is_stale, load_pair_states
+import event_log
 import spotify_control
 import trade_alerts
 from config import (
@@ -46,6 +47,7 @@ PORT = 8050
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "bot_state.db"
 HTML_PATH = BASE_DIR / "hud.html"
+_BOT_LOG = event_log.LogReader(BASE_DIR / "logs" / "bot.log")
 NY_TZ = pytz.timezone("America/New_York")
 PAIRS = list(SYMBOLS)  # every pair the bot trades, from config.py
 
@@ -602,56 +604,22 @@ def build_telemetry_payload(selected_pair: str = PAIRS[0]) -> dict:
     today_str = now_ny.strftime("%Y-%m-%d")
     radar = [build_radar_entry(pair_snapshots[p], today_str) for p in PAIRS]
 
-    thought_log = [
-        {
-            "time": now_ny.strftime("%H:%M:%S"),
-            "tag": "RISK_STATE",
-            "text": f"Session {session_date} | NAV ${live_nav:,.2f} (Day Start ${day_start_eq:,.2f}) | Trades: {trades_today}",
-            "tone": "emerald" if not daily_halted else "amber",
-        },
-        {
-            "time": now_ny.strftime("%H:%M:%S"),
-            "tag": "RISK_BUDGET",
-            "text": f"Risk deployed: ${risk_used_usd:,.2f} / ${daily_risk_cap_usd:,.2f} cap | Open: {open_trade_count} | Latency: {_LAST_LATENCY_MS}ms",
-            "tone": "cyan",
-        },
-        {
-            "time": RANGE_END_HHMM + ":00",
-            "tag": "ORB_QUALITY",
-            "text": f"{active_market['instrument']} ORB {active_market['orb_height_pips'] or '-'}p vs {active_market['orb_avg_pips'] or '-'}p avg ({active_market['orb_quality']}) [{active_market['range_source']}]",
-            "tone": "emerald",
-        },
-    ]
-    if not bot_live:
-        thought_log.insert(
-            0,
-            {
-                "time": now_ny.strftime("%H:%M:%S"),
-                "tag": "BOT_OFFLINE",
-                "text": "No live update from main.py in the last 2 min - showing HUD-calculated range (same 08:00-09:30 rule).",
-                "tone": "amber",
-            },
-        )
+    # Activity log: today's events in plain English, oldest first (see event_log.py)
+    event_lines = _BOT_LOG.lines()
     for p in PAIRS:
         b = pair_snapshots[p].get("bot")
-        if b and b.get("last_event"):
-            ev = b["last_event"]
-            # Event lines look like "[YYYY-MM-DD HH:MM:SS ET] [SYM] message"
-            ev_time = ev[12:20] if ev.startswith("[") and len(ev) > 20 else now_ny.strftime("%H:%M:%S")
-            ev_text = ev.split("] ", 2)[-1]
-            thought_log.append(
-                {"time": ev_time, "tag": f"BOT_{p}", "text": ev_text, "tone": "cyan"}
-            )
-    if halt_reason and ".exe" not in halt_reason.lower():
-        thought_log.insert(
-            0,
-            {
-                "time": now_ny.strftime("%H:%M:%S"),
-                "tag": "HALT_ALERT",
-                "text": f"Daily halt active: {halt_reason}",
-                "tone": "amber",
-            },
-        )
+        saved = event_log.parse_line(b["last_event"]) if b and b.get("last_event") else None
+        if saved:
+            event_lines.append(saved)
+    activity = event_log.build_events(event_lines, today_str, len(PAIRS))
+    if account_blown:
+        log_notice = "Trading has stopped: the account reached its maximum total loss."
+    elif daily_halted:
+        log_notice = "Trading has stopped for today: a daily limit was reached."
+    elif not bot_live:
+        log_notice = "The bot is not sending updates right now."
+    else:
+        log_notice = ""
 
     action_tape = []
     proximity_gauges = []
@@ -742,7 +710,9 @@ def build_telemetry_payload(selected_pair: str = PAIRS[0]) -> dict:
             "account_blown": account_blown,
             "open_trades": open_trade_count,
         },
-        "thought_log": thought_log,
+        "activity_log": activity["events"],
+        "activity_day": activity["day"],
+        "activity_notice": log_notice,
         "action_tape": action_tape,
         "ribbon_items": ribbon_items,
         "market": active_market,

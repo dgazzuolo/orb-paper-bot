@@ -515,7 +515,7 @@
     }
     .log-item {
       display: grid;
-      grid-template-columns: 62px 86px 1fr;
+      grid-template-columns: 56px 74px 1fr;
       gap: 7px;
       align-items: center;
       background: rgba(17, 26, 43, 0.75);
@@ -527,6 +527,15 @@
     }
     .log-item.emerald { border-left-color: var(--emerald); }
     .log-item.amber { border-left-color: var(--amber); }
+    .log-item.crimson { border-left-color: var(--crimson); }
+    .log-notice {
+      color: var(--amber);
+      border: 1px solid var(--amber);
+      border-radius: 7px;
+      padding: 6px 9px;
+      margin-bottom: 7px;
+      font-size: 11px;
+    }
     .log-time { color: var(--muted); font-size: 10px; }
     .log-tag { color: var(--cyan); font-weight: 700; font-size: 10px; }
 
@@ -958,10 +967,11 @@
   <div class="grid-bottom">
     <div class="card">
       <div class="card-header">
-        <span>STRATEGY THOUGHT &amp; GATE LOG</span>
-        <span>SQLITE RO</span>
+        <span>WHAT THE BOT IS DOING</span>
+        <span id="activityDay">NEWEST AT BOTTOM</span>
       </div>
-      <div class="log-list" id="thoughtList"></div>
+      <div class="log-notice" id="activityNotice" hidden></div>
+      <div class="log-list" id="activityList"></div>
     </div>
 
     <div class="card">
@@ -1956,6 +1966,32 @@
       ctx.fillText(`$${Math.round(mc.p10[mc.p10.length - 1]).toLocaleString()}`, w - padR + 5, yOf(mc.p10[mc.p10.length - 1]) + 3);
     }
 
+    // Activity log: oldest first, newest at the bottom. Follows new events unless you scrolled up.
+    let lastActivityHtml = null;
+    function renderActivityLog(data) {
+      const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+      const day = new Date(`${data.activity_day}T12:00:00`)
+        .toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" }).toUpperCase();
+      document.getElementById("activityDay").textContent = `${day} · NEWEST AT BOTTOM`;
+      const notice = document.getElementById("activityNotice");
+      notice.textContent = data.activity_notice;
+      notice.hidden = !data.activity_notice;
+
+      const html = data.activity_log.map((item) => `
+          <div class="log-item ${item.tone}">
+            <span class="log-time">${esc(item.time)}</span>
+            <span class="log-tag">${esc(item.tag)}</span>
+            <span>${esc(item.text)}</span>
+          </div>
+        `).join("") || '<div class="log-time">Nothing has happened yet today.</div>';
+      if (html === lastActivityHtml) return;
+      const el = document.getElementById("activityList");
+      const atBottom = lastActivityHtml === null || el.scrollHeight - el.scrollTop - el.clientHeight < 12;
+      el.innerHTML = html;
+      lastActivityHtml = html;
+      if (atBottom) el.scrollTop = el.scrollHeight;
+    }
+
     async function refreshTelemetry() {
       try {
         const res = await fetch(`/api/state?pair=${encodeURIComponent(selectedPair)}`);
@@ -2075,14 +2111,7 @@
         document.getElementById("mcProb").textContent = `${mc.prob_profit}%`;
         document.getElementById("mcEv").textContent = `${mc.ev_r >= 0 ? "+" : ""}${mc.ev_r.toFixed(2)}R`;
 
-        const thoughtEl = document.getElementById("thoughtList");
-        thoughtEl.innerHTML = data.thought_log.map((item) => `
-          <div class="log-item ${item.tone}">
-            <span class="log-time">${item.time}</span>
-            <span class="log-tag">[${item.tag}]</span>
-            <span>${item.text}</span>
-          </div>
-        `).join("");
+        renderActivityLog(data);
 
         const tapeEl = document.getElementById("tapeList");
         tapeEl.innerHTML = data.action_tape.map((row) => `

@@ -78,7 +78,7 @@ start_one() {
         return
     fi
     tmux new-session -d -s "$session" -c "$APP_DIR" \
-        "'$PY' '$APP_DIR/$script' 2>&1 | tee -a '$LOG_DIR/$log'; echo; echo '[$script exited - press Enter to close]'; read -r"
+        "'$PY' -u '$APP_DIR/$script' 2>&1 | tee -a '$LOG_DIR/$log'; echo; echo '[$script exited - press Enter to close]'; read -r"
     echo "  started $script  (tmux session '$session', log: logs/$log)"
 }
 
